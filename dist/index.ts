@@ -283,6 +283,7 @@ function loadConfig(cwd, env = process.env) {
 var OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
 var OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
 var OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
+var OM_REFLECTIONS_DROPPED = "om.reflections.dropped";
 var OM_FOLDED = "om.folded";
 var RELEVANCE_VALUES = ["low", "medium", "high", "critical"];
 var MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
@@ -298,6 +299,9 @@ function isNonEmptyStringArray(value) {
 function isMemoryId(value) {
   return typeof value === "string" && MEMORY_ID_PATTERN.test(value);
 }
+function isMemoryIdArray(value) {
+  return Array.isArray(value) && value.length > 0 && value.every(isMemoryId);
+}
 function isTokenCount(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -310,7 +314,7 @@ function isObservation(value) {
 }
 function isReflection(value) {
   if (!isPlainRecord(value)) return false;
-  return isMemoryId(value.id) && isNonEmptyString(value.content) && !/\r|\n/.test(value.content) && isNonEmptyStringArray(value.supportingObservationIds) && isTokenCount(value.tokenCount);
+  return isMemoryId(value.id) && isNonEmptyString(value.content) && !/\r|\n/.test(value.content) && isNonEmptyStringArray(value.supportingObservationIds) && isTokenCount(value.tokenCount) && (value.replaces === void 0 || isMemoryIdArray(value.replaces));
 }
 function isObservationsRecordedData(value) {
   if (!isPlainRecord(value)) return false;
@@ -324,6 +328,12 @@ function isObservationsDroppedData(value) {
   if (!isPlainRecord(value)) return false;
   return isNonEmptyStringArray(value.observationIds) && isNonEmptyString(value.coversUpToId);
 }
+function isReflectionsDroppedData(value) {
+  if (!isPlainRecord(value)) return false;
+  if (!isMemoryIdArray(value.reflectionIds) || !isNonEmptyString(value.coversUpToId)) return false;
+  if (value.replacedBy === void 0) return true;
+  return isMemoryId(value.replacedBy) && !value.reflectionIds.includes(value.replacedBy);
+}
 function isMemoryDetails(value) {
   if (!isPlainRecord(value)) return false;
   return value.type === OM_FOLDED && value.version === 1 && typeof value.fullFold === "boolean" && Array.isArray(value.observations) && value.observations.every(isObservation) && Array.isArray(value.reflections) && value.reflections.every(isReflection) && (value.foldThroughEntryId === void 0 || typeof value.foldThroughEntryId === "string");
@@ -336,6 +346,9 @@ function isReflectionsRecordedEntry(entry) {
 }
 function isObservationsDroppedEntry(entry) {
   return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_DROPPED && isObservationsDroppedData(entry.data);
+}
+function isReflectionsDroppedEntry(entry) {
+  return entry.type === "custom" && entry.customType === OM_REFLECTIONS_DROPPED && isReflectionsDroppedData(entry.data);
 }
 function buildObservationsRecordedData(observations, coversUpToId) {
   if (observations.length === 0 || !isNonEmptyString(coversUpToId)) return void 0;
@@ -542,6 +555,8 @@ function foldLedger(entries, options = {}) {
   const observationsById = /* @__PURE__ */ new Map();
   const reflectionsById = /* @__PURE__ */ new Map();
   const droppedObservationIds = /* @__PURE__ */ new Set();
+  const retiredReflectionIds = /* @__PURE__ */ new Set();
+  const reflectionReplacedBy = /* @__PURE__ */ new Map();
   const endIdx = foldEndIndex(entries, options.upToEntryId);
   for (let i = 0; i <= endIdx; i++) {
     const entry = entries[i];
@@ -569,16 +584,29 @@ function foldLedger(entries, options = {}) {
       for (const observationId of entry.data.observationIds) {
         droppedObservationIds.add(observationId);
       }
+      continue;
+    }
+    if (isCustomEntry(entry, OM_REFLECTIONS_DROPPED)) {
+      if (!isReflectionsDroppedData(entry.data)) continue;
+      const { replacedBy } = entry.data;
+      for (const reflectionId of entry.data.reflectionIds) {
+        retiredReflectionIds.add(reflectionId);
+        if (replacedBy && !reflectionReplacedBy.has(reflectionId)) reflectionReplacedBy.set(reflectionId, replacedBy);
+      }
     }
   }
   const observations = Array.from(observationsById.values());
   const activeObservations = observations.filter((observation) => !droppedObservationIds.has(observation.id));
   const reflections = Array.from(reflectionsById.values());
+  const activeReflections = reflections.filter((reflection) => !retiredReflectionIds.has(reflection.id));
   return {
     observations,
     activeObservations,
     droppedObservationIds,
     reflections,
+    activeReflections,
+    retiredReflectionIds,
+    reflectionReplacedBy,
     observationsById,
     reflectionsById
   };
@@ -623,6 +651,7 @@ function foldProjection(entries, options) {
   const observationsById = /* @__PURE__ */ new Set();
   const reflectionsById = /* @__PURE__ */ new Set();
   const droppedObservationIds = /* @__PURE__ */ new Set();
+  const retiredReflectionIds = /* @__PURE__ */ new Set();
   for (const entry of entries) {
     if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, observationsBoundary)) {
       for (const observation of entry.data.observations) {
@@ -642,11 +671,15 @@ function foldProjection(entries, options) {
     }
     if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, dropsBoundary)) {
       for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
+      continue;
+    }
+    if (isReflectionsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, reflectionsBoundary)) {
+      for (const reflectionId of entry.data.reflectionIds) retiredReflectionIds.add(reflectionId);
     }
   }
   return {
     observations: observations.filter((observation) => !droppedObservationIds.has(observation.id)),
-    reflections
+    reflections: reflections.filter((reflection) => !retiredReflectionIds.has(reflection.id))
   };
 }
 function projectionFromMemoryDetails(details) {
@@ -726,10 +759,12 @@ function diffProjection(visible, full) {
   const visibleObservationIds = new Set(visible.observations.map((observation) => observation.id));
   const fullObservationIds = new Set(full.observations.map((observation) => observation.id));
   const visibleReflectionIds = new Set(visible.reflections.map((reflection) => reflection.id));
+  const fullReflectionIds = new Set(full.reflections.map((reflection) => reflection.id));
   return {
     observationsOnlyInFull: full.observations.filter((observation) => !visibleObservationIds.has(observation.id)),
     reflectionsOnlyInFull: full.reflections.filter((reflection) => !visibleReflectionIds.has(reflection.id)),
-    droppedOnlyInFull: visible.observations.filter((observation) => !fullObservationIds.has(observation.id))
+    droppedOnlyInFull: visible.observations.filter((observation) => !fullObservationIds.has(observation.id)),
+    reflectionsRetiredOnlyInFull: visible.reflections.filter((reflection) => !fullReflectionIds.has(reflection.id))
   };
 }
 
@@ -755,6 +790,8 @@ function indexLedger(entries) {
   const observations = [];
   const reflections = [];
   const droppedIds = /* @__PURE__ */ new Set();
+  const retiredReflectionIds = /* @__PURE__ */ new Set();
+  const reflectionReplacedBy = /* @__PURE__ */ new Map();
   for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
     const entry = entries[entryIndex];
     if (isObservationsRecordedEntry(entry)) {
@@ -771,9 +808,17 @@ function indexLedger(entries) {
     }
     if (isObservationsDroppedEntry(entry)) {
       entry.data.observationIds.forEach((id) => droppedIds.add(id));
+      continue;
+    }
+    if (isReflectionsDroppedEntry(entry)) {
+      const { replacedBy } = entry.data;
+      for (const id of entry.data.reflectionIds) {
+        retiredReflectionIds.add(id);
+        if (replacedBy && !reflectionReplacedBy.has(id)) reflectionReplacedBy.set(id, replacedBy);
+      }
     }
   }
-  return { observations, reflections, droppedIds };
+  return { observations, reflections, droppedIds, retiredReflectionIds, reflectionReplacedBy };
 }
 function resolveObservationSources(entries, observation, location) {
   const sourceEntryIds = uniqueStrings(observation.sourceEntryIds);
@@ -820,7 +865,13 @@ function notFound(memoryId) {
   };
 }
 function recallMemorySources(entries, memoryId) {
-  const { observations: indexedObservations, reflections: indexedReflections, droppedIds } = indexLedger(entries);
+  const {
+    observations: indexedObservations,
+    reflections: indexedReflections,
+    droppedIds,
+    retiredReflectionIds,
+    reflectionReplacedBy
+  } = indexLedger(entries);
   const directObservationMatches2 = indexedObservations.filter(({ observation }) => observation.id === memoryId);
   const reflectionMatches = indexedReflections.filter(({ reflection }) => reflection.id === memoryId);
   if (directObservationMatches2.length === 0 && reflectionMatches.length === 0) return notFound(memoryId);
@@ -849,11 +900,26 @@ function recallMemorySources(entries, memoryId) {
     }
   }
   const recalledObservations = Array.from(recalledByKey.values());
-  const recalledReflections = reflectionMatches.map(({ reflection, entryId, recordIndex }) => ({
-    reflection,
-    reflectionEntryId: entryId,
-    reflectionRecordIndex: recordIndex
-  }));
+  const reflectionsById = /* @__PURE__ */ new Map();
+  for (const { reflection } of indexedReflections) {
+    if (!reflectionsById.has(reflection.id)) reflectionsById.set(reflection.id, reflection);
+  }
+  const recalledReflections = reflectionMatches.map(({ reflection, entryId, recordIndex }) => {
+    const replacedIds = uniqueStrings(reflection.replaces ?? []);
+    const replacedBy = reflectionReplacedBy.get(reflection.id);
+    return {
+      reflection,
+      reflectionEntryId: entryId,
+      reflectionRecordIndex: recordIndex,
+      status: retiredReflectionIds.has(reflection.id) ? "retired" : "active",
+      ...replacedBy ? { replacedBy } : {},
+      replacedReflections: replacedIds.flatMap((id) => {
+        const replaced = reflectionsById.get(id);
+        return replaced ? [replaced] : [];
+      }),
+      missingReplacedReflectionIds: replacedIds.filter((id) => !reflectionsById.has(id))
+    };
+  });
   const sourceEntries = uniqueById(recalledObservations.flatMap((match) => match.sourceEntries));
   const missingSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.missingSourceEntryIds));
   const nonSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.nonSourceEntryIds));
@@ -1090,9 +1156,14 @@ function registerStatusCommand(pi, runtime) {
           removedSuffix(drift.droppedOnlyInFull.length)
         ]
       );
+      const retiredReflectionCount = folded.reflections.length - folded.activeReflections.length;
+      const reflectionCounts = retiredReflectionCount > 0 ? `${folded.reflections.length} recorded / ${retiredReflectionCount} retired / ${folded.activeReflections.length} active / ${visible.reflections.length} visible` : `${folded.reflections.length} recorded / ${visible.reflections.length} visible`;
       const reflectionLine2 = appendSuffixes(
-        `Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
-        [addedSuffix(drift.reflectionsOnlyInFull.length)]
+        `Reflections:  ${reflectionCounts}`,
+        [
+          addedSuffix(drift.reflectionsOnlyInFull.length),
+          removedSuffix(drift.reflectionsRetiredOnlyInFull.length)
+        ]
       );
       const obsProgress = rawTokensSinceObservationCoverage(entries);
       const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
@@ -1217,19 +1288,27 @@ function registerViewCommand(pi, runtime, options = {}) {
       runtime.ensureConfig(ctx.cwd);
       const entries = ctx.sessionManager.getBranch();
       const mode = firstArg(args);
-      const notifyWithCopy = async (output) => {
+      const notifyWithCopy = async (output, note) => {
         const copied = await copyToClipboard(output).catch(() => false);
-        ctx.ui.notify(
-          copied ? `${output}
+        const shown = note ? `${output}
 
-Copied /om:view output to clipboard.` : `${output}
+${note}` : output;
+        ctx.ui.notify(
+          copied ? `${shown}
+
+Copied /om:view output to clipboard.` : `${shown}
 
 Warning: failed to copy /om:view output to clipboard.`,
           "info"
         );
       };
       if (mode === "full") {
-        await notifyWithCopy(renderContentOnlyProjection(fullProjection(entries), "recorded"));
+        const folded = foldLedger(entries);
+        const retiredCount = folded.reflections.length - folded.activeReflections.length;
+        await notifyWithCopy(
+          renderContentOnlyProjection(fullProjection(entries), "recorded"),
+          retiredCount > 0 ? `Retired reflections: ${retiredCount} (not shown; recallable by id)` : void 0
+        );
         return;
       }
       if (mode && mode !== "visible") {
@@ -3174,7 +3253,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
   const folded = foldLedger(entries);
   const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
     const reflectorMemory = boundWorkerMemory(
-      folded.reflections,
+      folded.activeReflections,
       folded.activeObservations,
       resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow)
     );
@@ -3249,7 +3328,10 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     debugLog("dropper.aborted", {});
     return "abort";
   }
-  const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
+  const reflectionsForDropper = mergeReflections(
+    folded.activeReflections,
+    sameRunReflections.filter((reflection) => !folded.retiredReflectionIds.has(reflection.id))
+  );
   const droppedIds = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker) => {
     const dropperMemory = boundWorkerMemory(
       reflectionsForDropper,
@@ -3624,8 +3706,18 @@ function sourceEntryDetails(entry, includeContent) {
 function observationDetails(observation, status) {
   return { id: observation.id, content: observation.content, timestamp: observation.timestamp, relevance: observation.relevance, ...status ? { status } : {} };
 }
-function reflectionDetails(reflection, reflectionIndex) {
-  return { id: reflection.id, content: reflection.content, supportingObservationIds: reflection.supportingObservationIds, reflectionIndex };
+function reflectionDetails(match) {
+  const { reflection } = match;
+  return {
+    id: reflection.id,
+    content: reflection.content,
+    supportingObservationIds: reflection.supportingObservationIds,
+    reflectionIndex: match.reflectionRecordIndex,
+    ...match.status === "retired" ? { status: "retired" } : {},
+    ...match.replacedBy ? { replacedBy: match.replacedBy } : {},
+    ...match.replacedReflections.length > 0 ? { replaces: match.replacedReflections.map(({ id, content }) => ({ id, content })) } : {},
+    ...match.missingReplacedReflectionIds.length > 0 ? { missingReplacedReflectionIds: match.missingReplacedReflectionIds } : {}
+  };
 }
 function observationMatchDetails(match, includeSourceContent = true) {
   const unavailable = match.missingSourceEntryIds.length > 0 || match.nonSourceEntryIds.length > 0;
@@ -3679,7 +3771,18 @@ function friendlySourceUnavailableMessage(match) {
   return `Observation ${match.observation.id} has source entries associated, but some are unavailable on the current branch or are not source-renderable.${missing}${nonSource}`;
 }
 function reflectionLineText(reflection) {
-  return `[${reflection.id}] ${reflection.content}`;
+  const status = reflection.status === "retired" ? " [retired]" : "";
+  return `[${reflection.id}]${status} ${reflection.content}`;
+}
+function retiredReflectionMessage(reflection) {
+  const replacement = reflection.replacedBy ? `; replaced by [${reflection.replacedBy}]` : "";
+  return `Reflection ${reflection.id} is retired from active memory but remains recallable${replacement}.`;
+}
+function replacedReflectionLines(reflections) {
+  return reflections.flatMap((reflection) => [
+    ...(reflection.replaces ?? []).map((replaced) => `[${replaced.id}] ${replaced.content}`),
+    ...(reflection.missingReplacedReflectionIds ?? []).map((id) => `[${id}] is unavailable on the current branch.`)
+  ]);
 }
 function observationLineText(observation) {
   const status = observation.status === "dropped" ? " [dropped]" : "";
@@ -3712,8 +3815,15 @@ function unavailableSupportingLineText(item) {
 function renderMemoryText(result) {
   const sections = [];
   if (result.collision) sections.push(`Memory id ${result.memoryId} matched multiple observations/reflections; returning all available evidence from the current branch.`);
-  if (result.reflections.length > 0) sections.push(`Reflections:
-${result.reflections.map((match) => reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex))).join("\n")}`);
+  const reflections = result.reflections.map(reflectionDetails);
+  if (reflections.length > 0) sections.push(`Reflections:
+${reflections.map(reflectionLineText).join("\n")}`);
+  for (const reflection of reflections) {
+    if (reflection.status === "retired") sections.push(retiredReflectionMessage(reflection));
+  }
+  const replacedLines = replacedReflectionLines(reflections);
+  if (replacedLines.length > 0) sections.push(`Replaces (retired):
+${replacedLines.join("\n")}`);
   if (result.observations.length > 0) sections.push(`Observations:
 ${result.observations.map((match) => observationLineText(observationDetails(match.observation, match.status))).join("\n")}`);
   if (result.missingSupportingObservationIds.length > 0) sections.push(`Unavailable supporting observations:
@@ -3731,7 +3841,7 @@ ${sourceText}`);
   return sections.join("\n\n");
 }
 function resultDetails(result, includeSourceContent = true) {
-  const reflections = result.reflections.map((match) => reflectionDetails(match.reflection, match.reflectionRecordIndex));
+  const reflections = result.reflections.map(reflectionDetails);
   const observations = result.observations.map((match) => observationMatchDetails(match, includeSourceContent));
   const directMatches = directObservationMatches(result).map((match) => observationMatchDetails(match, includeSourceContent));
   const sourceEntries = result.sourceEntries.map((entry) => sourceEntryDetails(entry, includeSourceContent));
@@ -3811,7 +3921,10 @@ function observationLine(observation) {
   return alignedRow("\u2713 observation", `${observation.timestamp} [${observation.relevance}]${status}`, observation.content);
 }
 function reflectionLine(reflection) {
-  return alignedRow("\u2713 reflection", "", reflection.content);
+  return alignedRow("\u2713 reflection", reflection.status === "retired" ? "retired" : "", reflection.content);
+}
+function replacedReflectionRows(reflection) {
+  return (reflection.replaces ?? []).map((replaced) => alignedRow("\u2713 replaces", "retired", replaced.content));
 }
 function noteLine(kind, text) {
   return alignedRow("\u2022 note", `[${kind}]`, text);
@@ -3833,7 +3946,7 @@ function pushSourceLines(lines, sources, expanded) {
 }
 function memoryRows(details) {
   if (isObservationOnly(details)) return details.matches.map((match) => observationLine(match.observation));
-  return [...details.reflections.map((reflection) => reflectionLine(reflection)), ...details.observations.map((observation) => observationLine(observation.observation))];
+  return [...details.reflections.flatMap((reflection) => [reflectionLine(reflection), ...replacedReflectionRows(reflection)]), ...details.observations.map((observation) => observationLine(observation.observation))];
 }
 function noteRows(details, sources) {
   const notes = [];
@@ -3846,6 +3959,11 @@ function noteRows(details, sources) {
     return notes;
   }
   if (details.collision) notes.push(noteLine("id collision", `multiple memory items share ${details.memoryId}`));
+  for (const reflection of details.reflections) {
+    if (reflection.status !== "retired") continue;
+    const replacement = reflection.replacedBy ? `; replaced by ${reflection.replacedBy}` : "";
+    notes.push(noteLine("retired", `reflection ${reflection.id} is retired from active memory but remains recallable${replacement}`));
+  }
   if (details.observations.some((match) => match.observation.status === "dropped")) notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
   if (details.unavailableSupportingObservations.length > 0) notes.push(noteLine("missing support", details.unavailableSupportingObservations.map((item) => item.observationId).join(", ")));
   if (details.missingSourceEntryIds.length > 0) notes.push(noteLine("missing source", details.missingSourceEntryIds.join(", ")));

@@ -513,6 +513,7 @@ async function runObserverStage(
 		});
 	}
 
+	// Full projection at the tip applies reflection retirements, so only active reflections reach the observer.
 	const fullMemory = fullProjection(entries);
 	const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
 	const priorReflections = memory.reflections.map(reflectionToSummaryLine);
@@ -624,7 +625,7 @@ async function runReflectorStage(
 	const folded = foldLedger(entries);
 	const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
 		const reflectorMemory = boundWorkerMemory(
-			folded.reflections,
+			folded.activeReflections,
 			folded.activeObservations,
 			resolveWorkerMemoryMaxTokens(runtime.config, (worker.model as { contextWindow?: number }).contextWindow),
 		);
@@ -712,7 +713,11 @@ async function runDropperStage(
 		return "abort";
 	}
 
-	const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
+	// A same-run reflection can reuse the id of a retired one; the tombstone keeps it retired, so it is not coverage.
+	const reflectionsForDropper = mergeReflections(
+		folded.activeReflections,
+		sameRunReflections.filter((reflection) => !folded.retiredReflectionIds.has(reflection.id)),
+	);
 	const droppedIds = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker) => {
 		// The dropper prunes old observations, so it sees the oldest ones that fit.
 		const dropperMemory = boundWorkerMemory(
