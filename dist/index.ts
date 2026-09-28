@@ -222,6 +222,8 @@ function normalizeSettingsConfig(value) {
   if (model) normalized.model = model;
   const fallbackModel = normalizeModel(value.fallbackModel);
   if (fallbackModel) normalized.fallbackModel = fallbackModel;
+  const reflectorModel = normalizeModel(value.reflectorModel);
+  if (reflectorModel) normalized.reflectorModel = reflectorModel;
   return normalized;
 }
 function readEnvConfig(env = process.env) {
@@ -2812,6 +2814,9 @@ function workerHeadersFor(ctx, resolved) {
   };
 }
 function workerThinkingLevel(runtime, resolved) {
+  if (resolved.reflectorModelUsed === true) {
+    return runtime.config.reflectorModel?.thinking ?? runtime.config.model?.thinking ?? "low";
+  }
   if (resolved.fallbackUsed === true) {
     return runtime.config.fallbackModel?.thinking ?? runtime.config.model?.thinking ?? "low";
   }
@@ -2832,7 +2837,25 @@ function observerChunkContextWindow(runtime, ctx, resolved) {
 function makeModelResolver(runtime, ctx) {
   let cached;
   let fallbackActive;
+  let reflectorCached;
   const resolve = async (stage) => {
+    if (stage === "reflector" && runtime.config.reflectorModel && typeof runtime.resolveReflectorModel === "function") {
+      reflectorCached ??= await runtime.resolveReflectorModel({
+        model: ctx.model,
+        modelRegistry: ctx.modelRegistry,
+        hasUI: ctx.hasUI,
+        ui: ctx.ui
+      });
+      if (reflectorCached.ok) {
+        runtime.reflectorModelFailureNotified = false;
+        return workerHeadersFor(ctx, reflectorCached);
+      }
+      debugLog("reflector.reflector_model_unavailable", { reason: reflectorCached.reason });
+      if (!runtime.reflectorModelFailureNotified && ctx.hasUI && ctx.ui) {
+        ctx.ui.notify(`Observational memory: ${reflectorCached.reason}; reflector uses the memory model`, "warning");
+        runtime.reflectorModelFailureNotified = true;
+      }
+    }
     if (fallbackActive) {
       runtime.resolveFailureNotified = false;
       return fallbackActive;
@@ -3304,6 +3327,7 @@ var Runtime = class {
   compactInFlight = false;
   compactHookInFlight = false;
   resolveFailureNotified = false;
+  reflectorModelFailureNotified = false;
   lastObserverError;
   lastReflectorError;
   lastDropperError;
@@ -3378,6 +3402,19 @@ var Runtime = class {
     const model = ctx.modelRegistry.find(target.provider, target.id);
     if (!model) return { ok: false, reason: `fallback model ${target.provider}/${target.id} not found` };
     return this.resolveCandidate(ctx, model);
+  }
+  /**
+   * Resolve `config.reflectorModel` with the same auth rules as the primary path.
+   * Returns `ok: false` when unset, absent from the registry, or carrying no usable
+   * credentials; the reflector then uses the regular memory model.
+   */
+  async resolveReflectorModel(ctx) {
+    const target = this.config.reflectorModel;
+    if (!target) return { ok: false, reason: "no reflector model configured" };
+    const model = ctx.modelRegistry.find(target.provider, target.id);
+    if (!model) return { ok: false, reason: `reflector model ${target.provider}/${target.id} not found` };
+    const result = await this.resolveCandidate(ctx, model);
+    return result.ok ? { ...result, reflectorModelUsed: true } : result;
   }
   /** Apply Pi's request-auth acceptance rule to one already-selected model. */
   async resolveCandidate(ctx, model) {
