@@ -644,6 +644,12 @@ function foldEndIndex(entries, upToEntryId) {
   const idx = entries.findIndex((entry) => entry.id === upToEntryId);
   return idx === -1 ? entries.length - 1 : idx;
 }
+function applyReflectionRetirement(reflectionIds, replacedBy, retiredReflectionIds, reflectionReplacedBy) {
+  for (const reflectionId of reflectionIds) {
+    retiredReflectionIds.add(reflectionId);
+    if (replacedBy && !reflectionReplacedBy.has(reflectionId)) reflectionReplacedBy.set(reflectionId, replacedBy);
+  }
+}
 function isCustomEntry(entry, customType) {
   return entry.type === "custom" && entry.customType === customType;
 }
@@ -653,6 +659,7 @@ function foldLedger(entries, options = {}) {
   const droppedObservationIds = /* @__PURE__ */ new Set();
   const retiredReflectionIds = /* @__PURE__ */ new Set();
   const reflectionReplacedBy = /* @__PURE__ */ new Map();
+  const reflectionRecordedAt = /* @__PURE__ */ new Map();
   const endIdx = foldEndIndex(entries, options.upToEntryId);
   for (let i = 0; i <= endIdx; i++) {
     const entry = entries[i];
@@ -671,6 +678,7 @@ function foldLedger(entries, options = {}) {
       for (const reflection of entry.data.reflections) {
         if (!reflectionsById.has(reflection.id)) {
           reflectionsById.set(reflection.id, reflection);
+          if (entry.timestamp) reflectionRecordedAt.set(reflection.id, entry.timestamp);
         }
       }
       continue;
@@ -684,11 +692,7 @@ function foldLedger(entries, options = {}) {
     }
     if (isCustomEntry(entry, OM_REFLECTIONS_DROPPED)) {
       if (!isReflectionsDroppedData(entry.data)) continue;
-      const { replacedBy } = entry.data;
-      for (const reflectionId of entry.data.reflectionIds) {
-        retiredReflectionIds.add(reflectionId);
-        if (replacedBy && !reflectionReplacedBy.has(reflectionId)) reflectionReplacedBy.set(reflectionId, replacedBy);
-      }
+      applyReflectionRetirement(entry.data.reflectionIds, entry.data.replacedBy, retiredReflectionIds, reflectionReplacedBy);
     }
   }
   const observations = Array.from(observationsById.values());
@@ -703,19 +707,10 @@ function foldLedger(entries, options = {}) {
     activeReflections,
     retiredReflectionIds,
     reflectionReplacedBy,
+    reflectionRecordedAt,
     observationsById,
     reflectionsById
   };
-}
-function reflectionRecordTimestamps(entries) {
-  const recordedAt = /* @__PURE__ */ new Map();
-  for (const entry of entries) {
-    if (!isCustomEntry(entry, OM_REFLECTIONS_RECORDED) || !isReflectionsRecordedData(entry.data)) continue;
-    for (const reflection of entry.data.reflections) {
-      if (!recordedAt.has(reflection.id)) recordedAt.set(reflection.id, entry.timestamp);
-    }
-  }
-  return recordedAt;
 }
 
 // src/session-ledger/projection.ts
@@ -917,11 +912,7 @@ function indexLedger(entries) {
       continue;
     }
     if (isReflectionsDroppedEntry(entry)) {
-      const { replacedBy } = entry.data;
-      for (const id of entry.data.reflectionIds) {
-        retiredReflectionIds.add(id);
-        if (replacedBy && !reflectionReplacedBy.has(id)) reflectionReplacedBy.set(id, replacedBy);
-      }
+      applyReflectionRetirement(entry.data.reflectionIds, entry.data.replacedBy, retiredReflectionIds, reflectionReplacedBy);
     }
   }
   return { observations, reflections, droppedIds, retiredReflectionIds, reflectionReplacedBy };
@@ -1306,10 +1297,11 @@ function registerStatusCommand(pi, runtime) {
         if (runtime.compactInFlight) lines.push("Auto-compaction: running");
         if (runtime.compactHookInFlight) lines.push("Compaction hook: running");
       }
-      if (runtime.lastObserverError || runtime.lastReflectorError || runtime.lastDropperError) {
+      if (runtime.lastObserverError || runtime.lastReflectorError || runtime.lastReviewError || runtime.lastDropperError) {
         lines.push("", "\u2500\u2500 Last error \u2500\u2500");
         if (runtime.lastObserverError) lines.push(`Observer: ${runtime.lastObserverError}`);
         if (runtime.lastReflectorError) lines.push(`Reflector: ${runtime.lastReflectorError}`);
+        if (runtime.lastReviewError) lines.push(`Review: ${runtime.lastReviewError}`);
         if (runtime.lastDropperError) lines.push(`Dropper: ${runtime.lastDropperError}`);
       }
       ctx.ui.notify(lines.join("\n"), "info");
@@ -2930,7 +2922,7 @@ Review the reflections. If none needs to change, do not call the tool.`;
     resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
   );
   for await (const event of stream) {
-    logAgentStreamError("reflector.review", event);
+    logAgentStreamError("review", event);
   }
   await stream.result();
   const retirements = [
@@ -2953,14 +2945,10 @@ Review the reflections. If none needs to change, do not call the tool.`;
 function capCoverage(entries, coversUpToId, options) {
   return options.coverageLimitId ? earlierCoverageMarkerId(entries, coversUpToId, options.coverageLimitId) : coversUpToId;
 }
-function pad2(n) {
-  return n.toString().padStart(2, "0");
-}
 function formatRecordedAt(timestamp) {
   if (!timestamp) return void 0;
   const d = new Date(timestamp);
-  if (Number.isNaN(d.getTime())) return void 0;
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return Number.isNaN(d.getTime()) ? void 0 : fmtLocal(d);
 }
 function sourceEntriesAfter(entries, index) {
   return entries.slice(index + 1).filter(isSourceEntry);
@@ -3436,7 +3424,7 @@ async function runReviewStep(pi, runtime, ctx, resolver, coversUpToId, newReflec
   const resolved = await resolver.resolve("reflector");
   if (!resolved) return void 0;
   const recordedAt = /* @__PURE__ */ new Map();
-  for (const [id, timestamp] of reflectionRecordTimestamps(entries)) {
+  for (const [id, timestamp] of folded.reflectionRecordedAt) {
     const formatted = formatRecordedAt(timestamp);
     if (formatted) recordedAt.set(id, formatted);
   }
@@ -3452,6 +3440,7 @@ async function runReviewStep(pi, runtime, ctx, resolver, coversUpToId, newReflec
   });
   const startedAt = Date.now();
   let result;
+  runtime.consolidationPhase = "review";
   try {
     result = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => runReflectionReview({
       model: worker.model,
@@ -3472,10 +3461,12 @@ async function runReviewStep(pi, runtime, ctx, resolver, coversUpToId, newReflec
   } catch (error) {
     if (wasAborted(runtime)) return void 0;
     debugLog("reflector.review_error", {
-      errorMessage: runtime.recordConsolidationStageError(ctx, "reflector", error),
+      errorMessage: runtime.recordConsolidationStageError(ctx, "review", error),
       elapsedMs: Date.now() - startedAt
     });
     return void 0;
+  } finally {
+    runtime.consolidationPhase = "reflector";
   }
   let wrote = false;
   const replacementData = result ? buildReflectionsRecordedData(result.replacements, coversUpToId) : void 0;
@@ -3859,6 +3850,7 @@ var Runtime = class {
   reflectorModelFailureNotified = false;
   lastObserverError;
   lastReflectorError;
+  lastReviewError;
   lastDropperError;
   /** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
   availabilityRecheckedAt = /* @__PURE__ */ new Map();
@@ -4038,6 +4030,7 @@ var Runtime = class {
     this.consolidationPhase = void 0;
     this.lastObserverError = void 0;
     this.lastReflectorError = void 0;
+    this.lastReviewError = void 0;
     this.lastDropperError = void 0;
     const controller = new AbortController();
     this.consolidationAbortController = controller;
@@ -4061,6 +4054,7 @@ var Runtime = class {
     const message = error instanceof Error ? error.message : String(error);
     if (phase === "observer") this.lastObserverError = message;
     if (phase === "reflector") this.lastReflectorError = message;
+    if (phase === "review") this.lastReviewError = message;
     if (phase === "dropper") this.lastDropperError = message;
     if (ctx.hasUI && ctx.ui)
       ctx.ui.notify(`Observational memory: ${phase} failed: ${formatNotifyError(message)}`, "warning");
@@ -4090,11 +4084,11 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 var RECALL_OBSERVATION_TOOL_NAME = "recall";
 var MEMORY_ID_PATTERN2 = /^[a-f0-9]{12}$/;
-function pad3(n) {
+function pad2(n) {
   return n.toString().padStart(2, "0");
 }
 function fmtLocal2(d) {
-  return `${d.getFullYear()}-${pad3(d.getMonth() + 1)}-${pad3(d.getDate())} ${pad3(d.getHours())}:${pad3(d.getMinutes())}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 function formatDisplayTimestamp(...values) {
   for (const v of values) {
