@@ -9,6 +9,7 @@ import {
 import { resolveCompactionMaxRetainedTokens, resolveCompactionSummaryMaxTokens } from "../config.js";
 import { estimateStringTokens } from "../tokens.js";
 import { debugLog, withDebugLogContext, type DebugLogContext } from "../debug-log.js";
+import { memorySize, type ReflectRequest } from "../reflect-report.js";
 import type { Runtime } from "../runtime.js";
 import { catchUpObserver } from "./compaction-catch-up.js";
 import {
@@ -21,9 +22,11 @@ import {
 	rawTokensAfterIndex,
 	renderSummaryWithBudget,
 	unobservedSourceSpanBefore,
+	visibleProjection,
 	type Entry,
 	type UnobservedSourceSpan,
 } from "../session-ledger/index.js";
+import { runConsolidationPipeline } from "./consolidation-trigger.js";
 
 const DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 20_000;
 
@@ -32,6 +35,41 @@ function observationsPoolMaxTokens(runtime: Runtime): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0
 		? value
 		: DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS;
+}
+
+/**
+ * The /om:reflect pass: run every memory worker now, under the consolidation lock, with everything it writes
+ * capped at the compaction cut so it lands in this fold. Worker failures are recorded by the pipeline.
+ */
+async function runReflectPass(
+	pi: ExtensionAPI,
+	runtime: Runtime,
+	ctx: ExtensionContext,
+	event: SessionBeforeCompactEvent,
+	request: ReflectRequest,
+): Promise<void> {
+	request.report.started = true;
+	request.report.before = memorySize(visibleProjection(ctx.sessionManager.getBranch() as Entry[]));
+	if (runtime.consolidationPromise) await runtime.consolidationPromise.catch(() => undefined);
+	const debugContext = {
+		enabled: runtime.config.debugLog === true,
+		cwd: ctx.cwd,
+		sessionId: ctx.sessionManager.getSessionId?.(),
+		sessionFile: ctx.sessionManager.getSessionFile?.(),
+		runId: `reflect-${Date.now().toString(36)}`,
+	};
+	await withDebugLogContext(debugContext, async () => {
+		const startedAt = Date.now();
+		debugLog("reflect.pass_start", { firstKeptEntryId: event.preparation.firstKeptEntryId });
+		await runtime.launchConsolidationTask(ctx, () => runConsolidationPipeline(pi, runtime, ctx, {
+			forceObservation: true,
+			forceReflection: true,
+			coverageLimitId: event.preparation.firstKeptEntryId,
+			signal: event.signal,
+			report: request.report,
+		}));
+		debugLog("reflect.pass_done", { ...request.report, elapsedMs: Date.now() - startedAt });
+	});
 }
 
 /**
@@ -159,7 +197,12 @@ function debugContext(runtime: Runtime, ctx: ExtensionContext): DebugLogContext 
 async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEvent, ctx: ExtensionContext, runtime: Runtime) {
 	const { preparation, branchEntries } = event;
 	const { firstKeptEntryId, tokensBefore } = preparation;
-	let entries = branchEntries as Entry[];
+	// Consume the one-shot /om:reflect request before any await so no later compaction repeats it.
+	const reflectRequest = runtime.reflectRequest;
+	runtime.reflectRequest = undefined;
+	if (reflectRequest) await runReflectPass(pi, runtime, ctx, event, reflectRequest);
+	// The forced pass appended ledger entries, so fold the live branch rather than the event snapshot.
+	let entries = (reflectRequest ? ctx.sessionManager.getBranch() : branchEntries) as Entry[];
 	const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
 	const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
 	const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
@@ -198,7 +241,7 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 		projection = buildCompactionProjection(
 			entries,
 			resolution.cut.foldThroughEntryId,
-			{ observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) },
+			{ observationsPoolMaxTokens: observationsPoolMaxTokens(runtime), forceFullFold: reflectRequest !== undefined },
 		);
 		const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
 		summary = rendered.text;
@@ -278,6 +321,7 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 		);
 	}
 
+	if (reflectRequest) reflectRequest.report.after = memorySize(projection);
 	return {
 		compaction: {
 			summary,
