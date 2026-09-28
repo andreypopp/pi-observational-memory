@@ -121,6 +121,8 @@ export interface Config {
 	 * cap from the reflector model's context window; see {@link resolveProjectContextMaxTokens}.
 	 */
 	projectContextMaxTokens?: number;
+	/** Maximum estimated tokens of the managed block /om:promote writes into the project's AGENTS.md. */
+	promoteMaxTokens: number;
 	showWorkerNotifications: boolean;
 	passive: boolean;
 	debugLog: boolean;
@@ -146,6 +148,7 @@ export const DEFAULTS: Config = {
 	compactionCatchUpMaxChunks: 2,
 	consolidateWhenIdle: false,
 	projectContext: true,
+	promoteMaxTokens: 1_500,
 	showWorkerNotifications: true,
 	passive: false,
 	debugLog: false,
@@ -376,6 +379,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 		"agentMaxTurns",
 		"agentMaxTokens",
 		"projectContextMaxTokens",
+		"promoteMaxTokens",
 	] as const;
 	for (const key of numberKeys) {
 		const normalizedValue = positiveIntegerOrUndefined(value[key]);
