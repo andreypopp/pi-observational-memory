@@ -362,6 +362,10 @@ function buildObservationsDroppedData(observationIds, coversUpToId) {
   if (observationIds.length === 0 || !isNonEmptyString(coversUpToId)) return void 0;
   return { observationIds, coversUpToId };
 }
+function buildReflectionsDroppedData(reflectionIds, coversUpToId, replacedBy) {
+  const data = replacedBy === void 0 ? { reflectionIds, coversUpToId } : { reflectionIds, replacedBy, coversUpToId };
+  return isReflectionsDroppedData(data) ? data : void 0;
+}
 
 // src/session-ledger/progress.ts
 var SOURCE_ENTRY_TYPES = /* @__PURE__ */ new Set(["message", "custom_message", "branch_summary"]);
@@ -610,6 +614,16 @@ function foldLedger(entries, options = {}) {
     observationsById,
     reflectionsById
   };
+}
+function reflectionRecordTimestamps(entries) {
+  const recordedAt = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    if (!isCustomEntry(entry, OM_REFLECTIONS_RECORDED) || !isReflectionsRecordedData(entry.data)) continue;
+    for (const reflection of entry.data.reflections) {
+      if (!recordedAt.has(reflection.id)) recordedAt.set(reflection.id, entry.timestamp);
+    }
+  }
+  return recordedAt;
 }
 
 // src/session-ledger/projection.ts
@@ -2723,7 +2737,7 @@ async function runReflector(args) {
     coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
   });
   const allowedObservationIds = observations.map((observation) => observation.id);
-  const existingReflectionIds = new Set(reflections.map((reflection) => reflection.id));
+  const existingReflectionIds = /* @__PURE__ */ new Set([...reflections.map((reflection) => reflection.id), ...args.knownReflectionIds ?? []]);
   const accumulated = /* @__PURE__ */ new Map();
   let toolCallCount = 0;
   let rawProposedReflectionCount = 0;
@@ -2835,7 +2849,220 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
   return acceptedReflections.length > 0 ? acceptedReflections : void 0;
 }
 
+// src/agents/reviewer/agent.ts
+import { agentLoop as agentLoop4 } from "@earendil-works/pi-agent-core";
+import { Type as Type4 } from "@earendil-works/pi-ai";
+
+// src/agents/reviewer/prompts.ts
+var REVIEW_SYSTEM = `You are reviewing the long-term memory of a coding assistant.
+
+The reflections below are the durable facts a future assistant sees automatically after its conversation is compacted. They accumulate over time, and some become stale, duplicated, superseded, or written as long progress reports. Your job is to leave a set of reflections that are all true, current, and worth reading every time.
+
+You receive:
+- CURRENT REFLECTIONS: "[id] (recorded YYYY-MM-DD HH:MM) content". Later recordings reflect later knowledge. Reflections marked [new] were recorded in this pass.
+- RECENT OBSERVATIONS: the newest working evidence, for judging what is still current. Do not turn observations into new facts.
+
+For every reflection decide one of:
+- KEEP: it is a durable, still-true fact a future assistant needs, and it is already concise. Do nothing; unmentioned reflections are kept. Most reflections should be kept.
+- RETIRE: it no longer deserves a place in memory. Typical reasons:
+  - a status snapshot ("as of", pending, in progress, uncommitted, delegated, being investigated) whose state has since moved on or which carries no lasting lesson;
+  - a change log of completed work (what shipped in which commit) with no rule, decision or gotcha a future assistant must act on;
+  - superseded: a later reflection states the newer truth, or it describes a decision or design that was later reversed;
+  - a duplicate of another reflection that is kept or replaced;
+  - a one-off detail (a specific pane, run id, window, pid) that only mattered at the time.
+- REPLACE: its durable content is worth keeping but it is too long, or several reflections describe the same topic. Write one short reflection that states the current truth, and list every reflection id it replaces.
+
+[new] reflections were just distilled from evidence: you may merge them into a replacement together with older reflections on the same topic, but never retire them outright.
+
+Rules for replacement content:
+- One or two sentences, usually under 50 words, single line, plain prose, no markdown.
+- State the durable fact, rule, preference, decision or gotcha and its reason. Drop the story: incident timelines, commit hashes, file lists, agent or run names, dates, "as of" status. Keep identifiers a future assistant needs to act (paths, commands, config keys, names of mechanisms).
+- Never use status wording (currently, pending, in progress, as of, still, now); state facts that stay true until the world changes.
+- When reflections conflict, the later recording wins; state only the current truth, never "this supersedes" and never cite reflection ids.
+- Use only facts present in the reflections. Never invent.
+- Preserve user preferences, constraints and decisions faithfully, in the user's words when they are distinctive.
+
+Be decisive but careful: user preferences, working rules, safety lessons (things that destroyed work or killed live processes) and still-true architecture principles should survive, rewritten if long. Everything else must earn its place.
+
+Record decisions with tidy_reflections. You may call it several times; each reflection id may appear in at most one retire or replace decision. The tool reports rejected decisions; fix and resubmit them if they still matter. If nothing needs to change, do not call the tool. When every reflection has been considered, stop calling the tool and reply with a one-line summary.`;
+
+// src/agents/reviewer/agent.ts
+var TidyReflectionsSchema = Type4.Object({
+  retire: Type4.Optional(Type4.Array(Type4.Object({
+    id: Type4.String(),
+    reason: Type4.String()
+  }))),
+  replace: Type4.Optional(Type4.Array(Type4.Object({
+    content: Type4.String({ minLength: 1 }),
+    replacesIds: Type4.Array(Type4.String(), { minItems: 1 }),
+    reason: Type4.String()
+  })))
+});
+function joinOrEmpty4(items) {
+  return items.length ? items.join("\n") : "(none yet)";
+}
+function normalizeContent(content) {
+  const normalized = truncateRecordContent(content.trim());
+  if (!normalized || /\r|\n/.test(normalized)) return void 0;
+  return normalized;
+}
+function reflectionToReviewLine(reflection, recordedAt, isNew) {
+  return `[${reflection.id}] (recorded ${recordedAt ?? "unknown"})${isNew ? " [new]" : ""} ${reflection.content}`;
+}
+function unionSupportingIds(reflections) {
+  return Array.from(new Set(reflections.flatMap((reflection) => reflection.supportingObservationIds)));
+}
+async function runReflectionReview(args) {
+  const { model, apiKey, headers, env, reflections, newReflectionIds, retiredReflectionIds, recordedAt, observations, signal } = args;
+  if (reflections.length === 0) return void 0;
+  const activeById = new Map(reflections.map((reflection) => [reflection.id, reflection]));
+  const decided = /* @__PURE__ */ new Set();
+  const plainRetirements = [];
+  const replacements = /* @__PURE__ */ new Map();
+  const retirementsByTarget = /* @__PURE__ */ new Map();
+  let toolCallCount = 0;
+  let rejectedCount = 0;
+  const tidyReflections = {
+    name: "tidy_reflections",
+    label: "Tidy reflections",
+    description: "Retire reflections, or replace one or more reflections with one short reflection. Unmentioned reflections are kept.",
+    parameters: TidyReflectionsSchema,
+    execute: async (_id, params) => {
+      toolCallCount++;
+      const problems = [];
+      const idProblem = (id) => {
+        if (!activeById.has(id)) return `${id} is not an active reflection`;
+        if (decided.has(id)) return `${id} was already decided`;
+        return void 0;
+      };
+      for (const item of params.retire ?? []) {
+        const problem = idProblem(item.id) ?? (newReflectionIds.has(item.id) ? `${item.id} is [new] and cannot be retired outright; merge it into a replacement instead` : void 0);
+        if (problem) {
+          problems.push(problem);
+          continue;
+        }
+        decided.add(item.id);
+        plainRetirements.push(item.id);
+      }
+      for (const item of params.replace ?? []) {
+        const replacesIds = Array.from(new Set(item.replacesIds));
+        const idProblems = replacesIds.map(idProblem).filter((problem) => problem !== void 0);
+        if (idProblems.length > 0) {
+          problems.push(`replacement rejected: ${idProblems.join(", ")}`);
+          continue;
+        }
+        const content = normalizeContent(item.content);
+        if (!content) {
+          problems.push("replacement rejected: content must be a non-empty single line");
+          continue;
+        }
+        const id = hashId(content);
+        if (retiredReflectionIds.has(id) || replacesIds.includes(id)) {
+          problems.push(`replacement rejected: its content matches a retired or replaced reflection; reword it`);
+          continue;
+        }
+        if (activeById.has(id)) {
+          if (decided.has(id) && !retirementsByTarget.has(id)) {
+            problems.push(`replacement rejected: its content matches ${id}, which was already decided; reword it`);
+            continue;
+          }
+          decided.add(id);
+          for (const replacedId of replacesIds) decided.add(replacedId);
+          retirementsByTarget.set(id, [...retirementsByTarget.get(id) ?? [], ...replacesIds]);
+          continue;
+        }
+        for (const replacedId of replacesIds) decided.add(replacedId);
+        const previous = replacements.get(id);
+        const allReplaced = [...previous?.replaces ?? [], ...replacesIds];
+        replacements.set(id, {
+          id,
+          content,
+          supportingObservationIds: unionSupportingIds(allReplaced.map((replacedId) => activeById.get(replacedId))),
+          tokenCount: estimateStringTokens(content),
+          replaces: allReplaced
+        });
+      }
+      rejectedCount += problems.length;
+      const replacedCount = Array.from(replacements.values()).reduce((sum, replacement) => sum + replacement.replaces.length, 0) + Array.from(retirementsByTarget.values()).reduce((sum, ids) => sum + ids.length, 0);
+      const untouched = reflections.filter((reflection) => !decided.has(reflection.id)).length;
+      const text = `Recorded. Retired ${plainRetirements.length}, replaced ${replacedCount} with ${replacements.size + retirementsByTarget.size}, ${untouched} untouched.${problems.length > 0 ? ` Problems: ${problems.join("; ")}` : ""}`;
+      return {
+        content: [{ type: "text", text }],
+        details: { retired: plainRetirements.length, replaced: replacedCount, problems: problems.length }
+      };
+    }
+  };
+  const reflectionLines = reflections.map((reflection) => reflectionToReviewLine(reflection, recordedAt.get(reflection.id), newReflectionIds.has(reflection.id)));
+  const userText = `CURRENT REFLECTIONS:
+${joinOrEmpty4(reflectionLines)}
+
+RECENT OBSERVATIONS:
+${joinOrEmpty4(observations.map(observationToSummaryLine))}
+
+Review the reflections. If none needs to change, do not call the tool.`;
+  const { system, prompts } = workerMessages(model, REVIEW_SYSTEM, userText);
+  const context = {
+    messages: system,
+    tools: [tidyReflections]
+  };
+  const reasoning = model.reasoning;
+  const thinkingLevel = args.thinkingLevel ?? "low";
+  const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
+  let turnCount = 0;
+  const config = {
+    model,
+    apiKey,
+    headers,
+    env,
+    maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
+    convertToLlm: (msgs) => msgs,
+    toolExecution: "sequential",
+    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
+    ...effectiveMaxTurns !== void 0 ? {
+      finishTurn: (turn) => {
+        if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
+        return ++turnCount >= effectiveMaxTurns ? { action: "end" } : void 0;
+      }
+    } : {}
+  };
+  const loop = args.agentLoop ?? agentLoop4;
+  const stream = loop(
+    prompts,
+    context,
+    config,
+    signal,
+    resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
+  );
+  for await (const event of stream) {
+    logAgentStreamError("reflector.review", event);
+  }
+  await stream.result();
+  const retirements = [
+    ...Array.from(replacements.values()).map((replacement) => ({ reflectionIds: replacement.replaces, replacedBy: replacement.id })),
+    ...Array.from(retirementsByTarget, ([replacedBy, reflectionIds]) => ({ reflectionIds, replacedBy })),
+    ...plainRetirements.length > 0 ? [{ reflectionIds: plainRetirements }] : []
+  ];
+  debugLog("reflector.review_result", {
+    toolCallCount,
+    reflectionCount: reflections.length,
+    replacementCount: replacements.size,
+    retiredCount: retirements.reduce((sum, retirement) => sum + retirement.reflectionIds.length, 0),
+    plainRetiredCount: plainRetirements.length,
+    rejectedCount
+  });
+  return retirements.length > 0 ? { replacements: Array.from(replacements.values()), retirements } : void 0;
+}
+
 // src/hooks/consolidation-trigger.ts
+function pad2(n) {
+  return n.toString().padStart(2, "0");
+}
+function formatRecordedAt(timestamp) {
+  if (!timestamp) return void 0;
+  const d = new Date(timestamp);
+  if (Number.isNaN(d.getTime())) return void 0;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
 function sourceEntriesAfter(entries, index) {
   return entries.slice(index + 1).filter(isSourceEntry);
 }
@@ -3082,7 +3309,7 @@ function consolidationSignal(runtime) {
 function wasAborted(runtime) {
   return consolidationSignal(runtime)?.aborted === true;
 }
-async function runConsolidationPipeline(pi, runtime, ctx) {
+async function runConsolidationPipeline(pi, runtime, ctx, options = {}) {
   const resolver = makeModelResolver(runtime, ctx);
   runtime.consolidationPhase = "observer";
   try {
@@ -3097,7 +3324,7 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
   runtime.consolidationPhase = "reflector";
   let reflectorResult;
   try {
-    reflectorResult = await runReflectorStage(pi, runtime, ctx, resolver);
+    reflectorResult = await runReflectorStage(pi, runtime, ctx, resolver, options);
     if (reflectorResult.outcome === "abort") return;
   } catch (error) {
     if (wasAborted(runtime)) return;
@@ -3234,10 +3461,10 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   );
   return "continue";
 }
-async function runReflectorStage(pi, runtime, ctx, resolver) {
+async function runReflectorStage(pi, runtime, ctx, resolver, options) {
   const entries = ctx.sessionManager.getBranch();
   const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), observedTokensSinceReflectionCoverage);
-  if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
+  if (!options.forceReflection && reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
   const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
   if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
@@ -3263,6 +3490,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
       headers: worker.headers,
       env: worker.env,
       reflections: reflectorMemory.reflections,
+      knownReflectionIds: new Set(folded.reflectionsById.keys()),
       observations: reflectorMemory.observations,
       maxTurns: runtime.config.agentMaxTurns,
       maxOutputTokens: runtime.config.agentMaxTokens,
@@ -3275,18 +3503,95 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
   }
-  if (!reflections) return { outcome: "continue", sameRunReflections: [] };
-  const data = buildReflectionsRecordedData(reflections, observationCoverageId);
-  if (!data) return { outcome: "continue", sameRunReflections: [] };
-  appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
+  const sameRunReflections = [];
+  const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : void 0;
+  if (data) {
+    appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
+    sameRunReflections.push(...data.reflections);
+  }
+  let reviewRecorded = false;
+  if (data || options.forceReflection) {
+    const replacements = await runReviewStep(pi, runtime, ctx, resolver, observationCoverageId, new Set(sameRunReflections.map((reflection) => reflection.id)));
+    if (replacements) {
+      reviewRecorded = true;
+      sameRunReflections.push(...replacements);
+    }
+  }
   return {
     outcome: "continue",
-    sameRunReflections: reflections,
-    effectiveReflectionCoverageId: data.coversUpToId
+    sameRunReflections,
+    effectiveReflectionCoverageId: data || reviewRecorded ? observationCoverageId : void 0
   };
 }
+async function runReviewStep(pi, runtime, ctx, resolver, coversUpToId, newReflectionIds) {
+  const entries = ctx.sessionManager.getBranch();
+  const folded = foldLedger(entries);
+  if (folded.activeReflections.length === 0) return void 0;
+  const resolved = await resolver.resolve("reflector");
+  if (!resolved) return void 0;
+  const recordedAt = /* @__PURE__ */ new Map();
+  for (const [id, timestamp] of reflectionRecordTimestamps(entries)) {
+    const formatted = formatRecordedAt(timestamp);
+    if (formatted) recordedAt.set(id, formatted);
+  }
+  const reflectionCount = folded.activeReflections.length;
+  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
+    `Observational memory: reflection review running over ${reflectionCount} reflection${reflectionCount === 1 ? "" : "s"}`,
+    "info"
+  );
+  debugLog("reflector.review_start", {
+    reflectionCount,
+    newReflectionCount: newReflectionIds.size,
+    observationCount: folded.activeObservations.length
+  });
+  const startedAt = Date.now();
+  let result;
+  try {
+    result = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => runReflectionReview({
+      model: worker.model,
+      apiKey: worker.apiKey,
+      headers: worker.headers,
+      env: worker.env,
+      reflections: folded.activeReflections,
+      newReflectionIds,
+      retiredReflectionIds: folded.retiredReflectionIds,
+      recordedAt,
+      observations: folded.activeObservations,
+      maxTurns: runtime.config.agentMaxTurns,
+      maxOutputTokens: runtime.config.agentMaxTokens,
+      thinkingLevel: workerThinkingLevel(runtime, worker),
+      modelRegistry: ctx.modelRegistry
+    }));
+  } catch (error) {
+    debugLog("reflector.review_error", {
+      errorMessage: runtime.recordConsolidationStageError(ctx, "reflector", error),
+      elapsedMs: Date.now() - startedAt
+    });
+    return void 0;
+  }
+  let wrote = false;
+  const replacementData = result ? buildReflectionsRecordedData(result.replacements, coversUpToId) : void 0;
+  if (replacementData) {
+    appendEntry(pi, OM_REFLECTIONS_RECORDED, replacementData);
+    wrote = true;
+  }
+  for (const retirement of result?.retirements ?? []) {
+    const data = buildReflectionsDroppedData(retirement.reflectionIds, coversUpToId, retirement.replacedBy);
+    if (!data) continue;
+    appendEntry(pi, OM_REFLECTIONS_DROPPED, data);
+    wrote = true;
+  }
+  debugLog("reflector.review_done", {
+    replacementCount: result?.replacements.length ?? 0,
+    retiredCount: result?.retirements.reduce((sum, retirement) => sum + retirement.reflectionIds.length, 0) ?? 0,
+    retirementEntryCount: result?.retirements.length ?? 0,
+    coversUpToId,
+    elapsedMs: Date.now() - startedAt
+  });
+  return wrote ? result.replacements : void 0;
+}
 async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, sameRunReflectionCoverageId) {
-  if (!sameRunReflectionCoverageId || sameRunReflections.length === 0) {
+  if (!sameRunReflectionCoverageId) {
     debugLog("dropper.waiting_for_reflection", { sameRunReflections: sameRunReflections.length });
     return "continue";
   }
@@ -3638,16 +3943,16 @@ var Runtime = class {
 };
 
 // src/tools/recall-observation.ts
-import { Type as Type4 } from "@earendil-works/pi-ai";
+import { Type as Type5 } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 var RECALL_OBSERVATION_TOOL_NAME = "recall";
 var MEMORY_ID_PATTERN2 = /^[a-f0-9]{12}$/;
-function pad2(n) {
+function pad3(n) {
   return n.toString().padStart(2, "0");
 }
 function fmtLocal2(d) {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return `${d.getFullYear()}-${pad3(d.getMonth() + 1)}-${pad3(d.getDate())} ${pad3(d.getHours())}:${pad3(d.getMinutes())}`;
 }
 function formatDisplayTimestamp(...values) {
   for (const v of values) {
@@ -4017,8 +4322,8 @@ var recallObservationTool = defineTool({
     "Do not use recall as semantic search or transcript browsing; you must already have a specific 12-character memory id.",
     "Do not recall every id preemptively. Recall only when exact source context will materially improve the next action."
   ],
-  parameters: Type4.Object({
-    id: Type4.String({
+  parameters: Type5.Object({
+    id: Type5.String({
       pattern: "^[a-f0-9]{12}$",
       description: "12-character lowercase hex observation or reflection id shown in compacted memory, /om:view, or a previous recall result. Must be a specific id; this tool does not search by topic."
     })
