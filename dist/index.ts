@@ -2665,11 +2665,6 @@ var TidyReflectionsSchema = Type5.Object({
 function joinOrEmpty4(items) {
   return items.length ? items.join("\n") : "(none yet)";
 }
-function normalizeContent(content) {
-  const normalized = truncateRecordContent(content.trim());
-  if (!normalized || /\r|\n/.test(normalized)) return void 0;
-  return normalized;
-}
 function reflectionToReviewLine(reflection, recordedAt, isNew) {
   return `[${reflection.id}] (recorded ${recordedAt ?? "unknown"})${isNew ? " [new]" : ""} ${reflection.content}`;
 }
@@ -2726,7 +2721,7 @@ async function runReflectionReview(args) {
           problems.push(`replacement rejected: ${idProblems.join(", ")}`);
           continue;
         }
-        const content = normalizeContent(item.content);
+        const content = normalizeReflectionContent(item.content);
         if (!content) {
           problems.push("replacement rejected: content must be a non-empty single line");
           continue;
