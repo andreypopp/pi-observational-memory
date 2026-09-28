@@ -1319,6 +1319,28 @@ function logAgentStreamError(stage, event) {
   });
 }
 
+// src/agents/worker-prompt.ts
+function isClaudeBridgeModel(model) {
+  return model.baseUrl === "claude-bridge";
+}
+function workerMessages(model, instructions, userText) {
+  const timestamp = Date.now();
+  if (isClaudeBridgeModel(model)) {
+    return {
+      system: [],
+      prompts: [{ role: "user", content: [{ type: "text", text: `${instructions}
+
+=====
+
+${userText}` }], timestamp }]
+    };
+  }
+  return {
+    system: [{ role: "system", content: instructions, timestamp }],
+    prompts: [{ role: "user", content: [{ type: "text", text: userText }], timestamp }]
+  };
+}
+
 // src/agents/worker-stream.ts
 import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
 function resolveWorkerStreamSimple(model, modelRegistry, override) {
@@ -1774,15 +1796,9 @@ Compress the following new conversation chunk into observations by calling recor
 
 NEW CONVERSATION CHUNK:
 ${conversation}`;
-  const prompts = [
-    {
-      role: "user",
-      content: [{ type: "text", text: userText }],
-      timestamp: Date.now()
-    }
-  ];
+  const { system, prompts } = workerMessages(model, OBSERVER_SYSTEM, userText);
   const context = {
-    messages: [{ role: "system", content: OBSERVER_SYSTEM, timestamp: Date.now() }],
+    messages: system,
     tools: [recordObservations]
   };
   const reasoning = model.reasoning;
@@ -2399,9 +2415,9 @@ ${joinOrEmpty2(observations.map((observation) => observationToDropperLine(observ
 Active observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.
 Maximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} observation${maxDropsAllowed === 1 ? "" : "s"}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.
 This maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
+  const { system, prompts } = workerMessages(model, DROPPER_SYSTEM, userText);
   const context = {
-    messages: [{ role: "system", content: DROPPER_SYSTEM, timestamp: Date.now() }],
+    messages: system,
     tools: [dropObservations]
   };
   const reasoning = model.reasoning;
@@ -2673,9 +2689,9 @@ CURRENT OBSERVATIONS:
 ${joinOrEmpty3(observations.map((observation) => observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById))))}
 
 Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
+  const { system, prompts } = workerMessages(model, REFLECTOR_SYSTEM, userText);
   const context = {
-    messages: [{ role: "system", content: REFLECTOR_SYSTEM, timestamp: Date.now() }],
+    messages: system,
     tools: [recordReflections]
   };
   const reasoning = model.reasoning;
