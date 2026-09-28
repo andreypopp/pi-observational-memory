@@ -48,6 +48,7 @@ describe("V3 config", () => {
 			compactionCatchUpMaxChunks: 2,
 			consolidateWhenIdle: false,
 			projectContext: true,
+			promotedMemory: true,
 			promoteMaxTokens: 1500,
 			groundMaxTurns: 60,
 			showWorkerNotifications: true,
@@ -180,6 +181,14 @@ describe("V3 config", () => {
 		});
 
 		expect(loadConfig(cwd, {})).toMatchObject({ projectContext: false, projectContextMaxTokens: 5000 });
+	});
+
+	it("parses the promotedMemory switch", () => {
+		writeJson(join(cwd, ".pi", "settings.json"), { "observational-memory": { promotedMemory: false } });
+		expect(loadConfig(cwd, {}).promotedMemory).toBe(false);
+
+		writeJson(join(cwd, ".pi", "settings.json"), { "observational-memory": { promotedMemory: "no" } });
+		expect(loadConfig(cwd, {}).promotedMemory).toBe(true);
 	});
 
 	it("defaults promoteMaxTokens to 1500 and accepts a positive integer", () => {
