@@ -356,7 +356,7 @@ function renderReflectReport(report) {
   }
   return lines.join("\n");
 }
-function renderGroundReport(report, grounding, block) {
+function renderGroundReport(report, grounding, promoted) {
   const lines = [renderReflectReport(report)];
   if (!grounding.reviewed) {
     lines.push("Grounding: the grounding review did not run; /om:status shows any memory worker error.");
@@ -364,7 +364,7 @@ function renderGroundReport(report, grounding, block) {
   }
   lines.push(
     `Grounding: ${grounding.toolCalls} tool call${grounding.toolCalls === 1 ? "" : "s"}; ${grounding.reflectionsRetiredStale} reflection${grounding.reflectionsRetiredStale === 1 ? "" : "s"} retired as stale, ${grounding.reflectionsRewritten} rewritten`,
-    block.rewritten + block.removed > 0 ? `Promoted lines: ${block.rewritten} rewritten, ${block.removed} removed (${block.status})` : `Promoted lines: ${block.status}`
+    promoted.rewritten + promoted.removed > 0 ? `Promoted lines: ${promoted.rewritten} rewritten, ${promoted.removed} removed (${promoted.status})` : `Promoted lines: ${promoted.status}`
   );
   if (grounding.staleText.length === 0) lines.push("Stale hand-written text: none found");
   else {
@@ -711,9 +711,9 @@ function serializeSourceAddressedBranchEntries(entries, options = {}) {
     const block = `${label}
 ${rendered}`;
     const separator = blocks.length > 0 ? "\n\n" : "";
-    const blockTokens2 = estimateStringTokens(`${separator}${block}`);
+    const blockTokens = estimateStringTokens(`${separator}${block}`);
     const maxTokens = options.maxTokens;
-    if (maxTokens !== void 0 && estimatedTokens + blockTokens2 > maxTokens) {
+    if (maxTokens !== void 0 && estimatedTokens + blockTokens > maxTokens) {
       if (blocks.length > 0) break;
       const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
       if (!excerpt) break;
@@ -725,7 +725,7 @@ ${rendered}`;
     }
     blocks.push(block);
     sourceEntryIds.push(entry.id);
-    estimatedTokens += blockTokens2;
+    estimatedTokens += blockTokens;
   }
   const text = blocks.join("\n\n");
   return { text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds };
@@ -2577,14 +2577,14 @@ function parsePromotedMemory(content) {
 function readPromotedMemory(path) {
   return existsSync3(path) ? readFileSync2(path, "utf8") : void 0;
 }
-function renderBlockLine(id, content) {
+function renderPromotedLine(id, content) {
   return `- [${id}] ${content}`;
 }
 function renderPromotedMemory(lines) {
   return `${[TITLE, "", INTRO, "", ...lines].join("\n")}
 `;
 }
-function blockTokens(lines) {
+function promotedLineTokens(lines) {
   return estimateStringTokens(renderPromotedMemory(lines));
 }
 
@@ -2605,14 +2605,14 @@ var ReviseBlockSchema = Type4.Object({
   report: Type4.Optional(Type4.Array(ReportItemSchema))
 });
 function createReviseBlockTool(args) {
-  const blockById = new Map(args.blockLines.map((line) => [line.id, line]));
+  const lineById = new Map(args.promotedLines.map((line) => [line.id, line]));
   const revisions = /* @__PURE__ */ new Map();
   const staleText = [];
-  const currentTokens = blockTokens(args.blockLines.map((line) => line.raw.trim()));
-  const linesWith = (candidate) => args.blockLines.flatMap((line) => {
+  const currentTokens = promotedLineTokens(args.promotedLines.map((line) => line.raw.trim()));
+  const linesWith = (candidate) => args.promotedLines.flatMap((line) => {
     const revision = candidate.get(line.id);
     if (!revision) return [line.raw.trim()];
-    return revision.action === "remove" ? [] : [renderBlockLine(hashId(revision.content), revision.content)];
+    return revision.action === "remove" ? [] : [renderPromotedLine(hashId(revision.content), revision.content)];
   });
   const tool = {
     name: "revise_promoted_block",
@@ -2625,7 +2625,7 @@ function createReviseBlockTool(args) {
       const newIds = new Set(Array.from(revisions.values()).flatMap((revision) => revision.action === "rewrite" ? [hashId(revision.content)] : []));
       for (const item of params.revise ?? []) {
         const reason = item.reason.trim();
-        if (!blockById.has(item.id)) {
+        if (!lineById.has(item.id)) {
           problems.push(`${item.id} is not a promoted block line`);
           continue;
         }
@@ -2646,7 +2646,7 @@ function createReviseBlockTool(args) {
           problems.push(`${item.id}: content must be a non-empty single line`);
           continue;
         }
-        if (!args.blockRecords.has(item.id)) {
+        if (!args.lineRecords.has(item.id)) {
           problems.push(`${item.id} has no recorded evidence to carry forward; remove it or leave it`);
           continue;
         }
@@ -2655,7 +2655,7 @@ function createReviseBlockTool(args) {
           problems.push(`${item.id}: its content matches the line itself or a retired reflection; reword it`);
           continue;
         }
-        if (blockById.has(newId) || args.activeReflectionIds.has(newId) || newIds.has(newId)) {
+        if (lineById.has(newId) || args.activeReflectionIds.has(newId) || newIds.has(newId)) {
           problems.push(`${item.id}: its content matches ${newId}, which already exists; remove the line instead`);
           continue;
         }
@@ -2664,9 +2664,9 @@ function createReviseBlockTool(args) {
       }
       if (accepted.size > 0) {
         const candidate = new Map([...revisions, ...accepted]);
-        const tokens = blockTokens(linesWith(candidate));
-        if (tokens > args.maxBlockTokens && tokens > currentTokens) {
-          problems.push(`the block would use ~${tokens} tokens, over the budget of ${args.maxBlockTokens}; shorten the rewrites`);
+        const tokens = promotedLineTokens(linesWith(candidate));
+        if (tokens > args.maxPromotedTokens && tokens > currentTokens) {
+          problems.push(`the block would use ~${tokens} tokens, over the budget of ${args.maxPromotedTokens}; shorten the rewrites`);
           accepted.clear();
         }
       }
@@ -2688,7 +2688,7 @@ function createReviseBlockTool(args) {
   return {
     tool,
     result: () => ({
-      blockRevisions: args.blockLines.flatMap((line) => revisions.get(line.id) ?? []),
+      lineRevisions: args.promotedLines.flatMap((line) => revisions.get(line.id) ?? []),
       staleText
     })
   };
@@ -2785,7 +2785,7 @@ function unionSupportingIds(reflections) {
 }
 async function runReflectionReview(args) {
   const { model, apiKey, headers, env, reflections, newReflectionIds, retiredReflectionIds, recordedAt, observations, signal, grounding } = args;
-  if (reflections.length === 0 && !(grounding && grounding.blockLines.length > 0)) return void 0;
+  if (reflections.length === 0 && !(grounding && grounding.promotedLines.length > 0)) return void 0;
   const activeById = new Map(reflections.map((reflection) => [reflection.id, reflection]));
   const newRetirableKinds = new Set(grounding ? ["project-instructions", "stale"] : ["project-instructions"]);
   const keptReason = (reason) => grounding ? reason.trim() || void 0 : void 0;
@@ -2883,18 +2883,18 @@ ${joinOrEmpty4(reflectionLines)}`;
 ${joinOrEmpty4(observations.map(observationToSummaryLine))}`;
   let toolCalls = 0;
   const reviseBlock = grounding ? createReviseBlockTool({
-    blockLines: grounding.blockLines,
-    blockRecords: grounding.blockRecords,
+    promotedLines: grounding.promotedLines,
+    lineRecords: grounding.lineRecords,
     activeReflectionIds: new Set(activeById.keys()),
     retiredReflectionIds,
-    maxBlockTokens: grounding.maxBlockTokens
+    maxPromotedTokens: grounding.maxPromotedTokens
   }) : void 0;
   const userText = grounding ? withProjectContext(
     args.projectContext,
     `${reflectionsText}
 
 ${basename(grounding.memoryPath)} PROMOTED LINES (${grounding.memoryPath}):
-${joinOrEmpty4(grounding.blockLines.map((line) => `[${line.id}] ${line.content}`))}
+${joinOrEmpty4(grounding.promotedLines.map((line) => `[${line.id}] ${line.content}`))}
 
 ${observationsText}
 
@@ -3324,7 +3324,7 @@ function reflectionToMemoryRecord(reflection, sessionId, promotedAt) {
 }
 
 // src/project-memory/promote.ts
-function blockLineRecords(lines, folded, memoryDir) {
+function promotedLineRecords(lines, folded, memoryDir) {
   const records = /* @__PURE__ */ new Map();
   for (const line of lines) {
     if (!line.hasId) continue;
@@ -3384,8 +3384,8 @@ function buildPromotePlan(args) {
     currentLines,
     droppedText: parsed.dropped,
     proposedLines,
-    currentTokens: blockTokens(currentLines.map((line) => line.raw.trim())),
-    tokens: blockTokens(lineTexts),
+    currentTokens: promotedLineTokens(currentLines.map((line) => line.raw.trim())),
+    tokens: promotedLineTokens(lineTexts),
     newContent: lineTexts.length > 0 ? renderPromotedMemory(lineTexts) : void 0,
     memoryRecords: closure.records,
     existingMemoryIds: closure.existingIds,
@@ -3688,9 +3688,9 @@ function groundingReviewArgs(runtime, grounding, folded) {
     tools: createRepoTools(grounding.target.root),
     root: grounding.target.root,
     memoryPath: grounding.target.memoryPath,
-    blockLines: grounding.parsed.lines,
-    blockRecords: blockLineRecords(grounding.parsed.lines, folded, grounding.target.memoryDir),
-    maxBlockTokens: runtime.config.promoteMaxTokens,
+    promotedLines: grounding.parsed.lines,
+    lineRecords: promotedLineRecords(grounding.parsed.lines, folded, grounding.target.memoryDir),
+    maxPromotedTokens: runtime.config.promoteMaxTokens,
     onToolCall: () => {
       grounding.toolCalls++;
       grounding.onToolCall?.();
@@ -4151,7 +4151,7 @@ async function runReviewStep(pi, runtime, ctx, resolver, coversUpToId, newReflec
   if (grounding && result) {
     if (result.grounding) {
       grounding.reviewed = true;
-      grounding.blockRevisions = result.grounding.blockRevisions;
+      grounding.lineRevisions = result.grounding.lineRevisions;
       grounding.staleText = result.grounding.staleText;
     }
     grounding.reflectionsRewritten += result.replacements.length;
@@ -4506,7 +4506,7 @@ function registerCompactionHook(pi, runtime) {
 function sameLines(a, b) {
   return a.length === b.length && a.every((line, index) => line.id === b[index].id && line.raw === b[index].raw);
 }
-function buildGroundBlockPlan(args) {
+function buildGroundPromotePlan(args) {
   const { target, folded } = args;
   const originalContent = readPromotedMemory(target.memoryPath);
   const { lines } = parsePromotedMemory(originalContent ?? "");
@@ -4514,7 +4514,7 @@ function buildGroundBlockPlan(args) {
     return { ok: false, reason: `the promoted lines in ${displayPath(target.memoryPath, args.cwd)} changed during grounding` };
   }
   const revisionById = new Map(args.revisions.map((revision) => [revision.id, revision]));
-  const records = blockLineRecords(lines, folded, target.memoryDir);
+  const records = promotedLineRecords(lines, folded, target.memoryDir);
   const proposedLines = [];
   const reasons = /* @__PURE__ */ new Map();
   const staleRetirements = [];
@@ -4535,7 +4535,7 @@ function buildGroundBlockPlan(args) {
       proposedLines.push({
         kind: "rewrite",
         id,
-        line: renderBlockLine(id, revision.content),
+        line: renderPromotedLine(id, revision.content),
         content: revision.content,
         fromIds: [line.id],
         replaces: [record.id],
@@ -4966,7 +4966,7 @@ var SetPromotedBlockSchema = Type6.Object({
   lines: Type6.Array(LineSchema)
 });
 function validatePromotedBlock(params, args) {
-  const blockById = new Map(args.blockLines.map((line) => [line.id, line]));
+  const lineById = new Map(args.promotedLines.map((line) => [line.id, line]));
   const activeById = new Map(args.activeReflections.map((reflection) => [reflection.id, reflection]));
   const problems = [];
   const usedIds = /* @__PURE__ */ new Set();
@@ -4995,7 +4995,7 @@ function validatePromotedBlock(params, args) {
         problems.push(`${where}: give either keepId or content with fromIds, not both`);
         return;
       }
-      const kept = blockById.get(item.keepId);
+      const kept = lineById.get(item.keepId);
       if (!kept) {
         problems.push(`${where}: ${item.keepId} is not an existing block line`);
         return;
@@ -5013,7 +5013,7 @@ function validatePromotedBlock(params, args) {
       problems.push(`${where}: fromIds must name the reflections or block lines it is written from`);
       return;
     }
-    const unknown = fromIds.filter((id2) => !activeById.has(id2) && !blockById.has(id2));
+    const unknown = fromIds.filter((id2) => !activeById.has(id2) && !lineById.has(id2));
     if (unknown.length > 0) {
       problems.push(`${where}: ${unknown.join(", ")} ${unknown.length === 1 ? "is" : "are"} not an active reflection or block line`);
       return;
@@ -5023,12 +5023,12 @@ function validatePromotedBlock(params, args) {
       const [sourceId] = fromIds;
       const reflection = activeById.get(sourceId);
       if (reflection && reflection.content === content) {
-        addLine({ kind: "promote", id: reflection.id, line: renderBlockLine(reflection.id, content), reflection }, where);
+        addLine({ kind: "promote", id: reflection.id, line: renderPromotedLine(reflection.id, content), reflection }, where);
         return;
       }
-      const blockLine = blockById.get(sourceId);
-      if (blockLine && blockLine.content === content) {
-        addLine({ kind: "keep", id: blockLine.id, line: blockLine.raw.trim() }, where);
+      const promotedLine2 = lineById.get(sourceId);
+      if (promotedLine2 && promotedLine2.content === content) {
+        addLine({ kind: "keep", id: promotedLine2.id, line: promotedLine2.raw.trim() }, where);
         return;
       }
     }
@@ -5037,12 +5037,12 @@ function validatePromotedBlock(params, args) {
       problems.push(`${where}: its content matches a retired or replaced reflection; reword it`);
       return;
     }
-    if (activeById.has(id) || blockById.has(id)) {
+    if (activeById.has(id) || lineById.has(id)) {
       problems.push(`${where}: its content matches ${id}, which is not in its fromIds; use that id instead`);
       return;
     }
     const sources = fromIds.flatMap((sourceId) => {
-      const record = activeById.get(sourceId) ?? args.blockRecords.get(sourceId);
+      const record = activeById.get(sourceId) ?? args.lineRecords.get(sourceId);
       return record ? [record] : [];
     });
     const supportingObservationIds = Array.from(new Set(sources.flatMap((source) => source.supportingObservationIds)));
@@ -5053,7 +5053,7 @@ function validatePromotedBlock(params, args) {
     addLine({
       kind: "rewrite",
       id,
-      line: renderBlockLine(id, content),
+      line: renderPromotedLine(id, content),
       content,
       fromIds,
       replaces: sources.map((source) => source.id),
@@ -5061,9 +5061,9 @@ function validatePromotedBlock(params, args) {
     }, where);
   });
   if (problems.length > 0) return { problems };
-  const tokens = blockTokens(lines.map((line) => line.line));
-  if (tokens > args.maxBlockTokens) {
-    return { problems: [`the block would use ~${tokens} tokens, over the budget of ${args.maxBlockTokens}; shorten, merge or drop lines`] };
+  const tokens = promotedLineTokens(lines.map((line) => line.line));
+  if (tokens > args.maxPromotedTokens) {
+    return { problems: [`the block would use ~${tokens} tokens, over the budget of ${args.maxPromotedTokens}; shorten, merge or drop lines`] };
   }
   return { lines, tokens };
 }
@@ -5089,23 +5089,23 @@ async function runPromoter(args) {
       }
       accepted = result;
       return {
-        content: [{ type: "text", text: `Accepted: ${result.lines.length} lines, ~${result.tokens} of ${args.maxBlockTokens} tokens.` }],
+        content: [{ type: "text", text: `Accepted: ${result.lines.length} lines, ~${result.tokens} of ${args.maxPromotedTokens} tokens.` }],
         details: { accepted: true, lines: result.lines.length, tokens: result.tokens }
       };
     }
   };
-  const blockText = args.blockLines.map((line) => `[${line.id}] ${line.content}`);
+  const promotedText = args.promotedLines.map((line) => `[${line.id}] ${line.content}`);
   const reflectionLines = args.activeReflections.map((reflection) => reflectionToReviewLine(reflection, args.recordedAt.get(reflection.id), false));
-  const currentTokens = blockTokens(args.blockLines.map((line) => line.raw.trim()));
+  const currentTokens = promotedLineTokens(args.promotedLines.map((line) => line.raw.trim()));
   const userText = withProjectContext(
     args.projectContext,
     `PROMOTED BLOCK:
-${joinOrEmpty4(blockText)}
+${joinOrEmpty4(promotedText)}
 
 ACTIVE REFLECTIONS:
 ${joinOrEmpty4(reflectionLines)}
 
-BLOCK BUDGET: ${args.maxBlockTokens} estimated tokens for the whole block (the current block uses ~${currentTokens}).
+BLOCK BUDGET: ${args.maxPromotedTokens} estimated tokens for the whole block (the current block uses ~${currentTokens}).
 
 Submit the new block, or do not call the tool if it should stay as it is.`
   );
@@ -5220,6 +5220,25 @@ async function withConsolidationLock(runtime, notify, work, doing = "promoting")
     release();
   }
 }
+async function confirmAndApplyPlan(pi, runtime, ctx, notify, status, plan, options) {
+  const { ui } = options;
+  const preview = [renderPromotePreview(plan, ctx.cwd, runtime.config.promoteMaxTokens, options.previewTitle), ...options.previewDetails ?? []].join("\n");
+  if (!ui) {
+    console.log(`${preview}
+
+${options.noUiNote}`);
+    return { status: "preview only" };
+  }
+  ui.notify(preview, "info");
+  if (!await ui.confirm(options.confirmTitle, promoteSummary(plan, ctx.cwd))) return { status: "declined" };
+  if (compactionBusy(runtime)) return { status: "busy" };
+  status.show(`${options.statusLabel}: writing ${basename5(plan.target.memoryPath)} and .memory/\u2026`);
+  const result = await withConsolidationLock(runtime, notify, async () => {
+    const entries = ctx.sessionManager.getBranch();
+    return applyPromotePlan(plan, entries, foldLedger(entries), (customType, data) => pi.appendEntry(customType, data), ctx.cwd);
+  }, options.doing);
+  return { status: "applied", result };
+}
 async function proposePromotion(runtime, ctx, notify, status) {
   const target = resolvePromoteTarget(ctx.cwd);
   const originalContent = readPromotedMemory(target.memoryPath);
@@ -5252,13 +5271,13 @@ async function proposePromotion(runtime, ctx, notify, status) {
       apiKey: worker.apiKey,
       headers: worker.headers,
       env: worker.env,
-      blockLines: parsed.lines,
-      blockRecords: blockLineRecords(parsed.lines, folded, target.memoryDir),
+      promotedLines: parsed.lines,
+      lineRecords: promotedLineRecords(parsed.lines, folded, target.memoryDir),
       activeReflections: folded.activeReflections,
       recordedAt,
       retiredReflectionIds: folded.retiredReflectionIds,
       projectContext: renderProjectContext(contextFiles, resolveProjectContextMaxTokens(runtime.config, contextWindow)).text,
-      maxBlockTokens: runtime.config.promoteMaxTokens,
+      maxPromotedTokens: runtime.config.promoteMaxTokens,
       maxTurns: runtime.config.agentMaxTurns,
       maxOutputTokens: runtime.config.agentMaxTokens,
       thinkingLevel: workerThinkingLevel(runtime, worker),
@@ -5310,42 +5329,36 @@ function registerPromoteCommand(pi, runtime) {
           status.hide();
         }
         if (!plan) return;
-        const preview = renderPromotePreview(plan, ctx.cwd, runtime.config.promoteMaxTokens);
-        if (!hasUI || !ui) {
-          console.log(`${preview}
-
-/om:promote needs an interactive session to apply; nothing was written.`);
-          return;
-        }
-        ui.notify(preview, "info");
-        if (!await ui.confirm("Promote memory?", promoteSummary(plan, ctx.cwd))) {
+        const applied = await confirmAndApplyPlan(pi, runtime, ctx, notify, status, plan, {
+          ui: hasUI ? ui : void 0,
+          noUiNote: "/om:promote needs an interactive session to apply; nothing was written.",
+          confirmTitle: "Promote memory?",
+          statusLabel: "Promoting memory"
+        });
+        if (applied.status === "preview only") return;
+        if (applied.status === "declined") {
           notify("Observational memory: /om:promote cancelled; nothing was written", "info");
           return;
         }
-        if (compactionBusy(runtime)) {
+        if (applied.status === "busy") {
           notify("Observational memory: a compaction started meanwhile; nothing was written. Run /om:promote again when it finishes", "warning");
           return;
         }
-        const confirmed = plan;
-        status.show(`Promoting memory: writing ${basename5(confirmed.target.memoryPath)} and .memory/\u2026`);
-        const result = await withConsolidationLock(runtime, notify, async () => {
-          const entries = ctx.sessionManager.getBranch();
-          return applyPromotePlan(confirmed, entries, foldLedger(entries), (customType, data) => pi.appendEntry(customType, data), ctx.cwd);
-        });
+        const { result } = applied;
         status.hide();
         if (!result.ok) {
           notify(`Observational memory: nothing was written: ${result.reason}. Run /om:promote again`, "warning");
           return;
         }
         debugLog("promote.applied", {
-          lines: confirmed.proposedLines.length,
-          tokens: confirmed.tokens,
+          lines: plan.proposedLines.length,
+          tokens: plan.tokens,
           memoryFilesWritten: result.memoryFilesWritten.length,
           memoryFilesRemoved: result.memoryFilesRemoved.length,
-          promoted: confirmed.promotedIds.length
+          promoted: plan.promotedIds.length
         });
         notify(
-          `Observational memory: promoted ${confirmed.promotedIds.length} line(s) into ${confirmed.target.memoryPath}, wrote ${result.memoryFilesWritten.length} and removed ${result.memoryFilesRemoved.length} .memory file(s). The main agent sees them from its next prompt; commit .memory.md and .memory/ together.`,
+          `Observational memory: promoted ${plan.promotedIds.length} line(s) into ${plan.target.memoryPath}, wrote ${result.memoryFilesWritten.length} and removed ${result.memoryFilesRemoved.length} .memory file(s). The main agent sees them from its next prompt; commit .memory.md and .memory/ together.`,
           "info"
         );
       } catch (error) {
@@ -5375,7 +5388,7 @@ var STAGE_LABELS = {
 };
 function groundProgress(status, grounding) {
   const startedAt = Date.now();
-  const blockName = basename6(grounding.target.memoryPath);
+  const memoryFileName = basename6(grounding.target.memoryPath);
   let spinner = false;
   let text;
   let timer;
@@ -5388,7 +5401,7 @@ function groundProgress(status, grounding) {
       if (stage === "review") {
         const reflections = detail?.reflections ?? 0;
         const lines = grounding.parsed.lines.length;
-        text = () => `checking ${reflections} reflection${reflections === 1 ? "" : "s"} and ${lines} ${blockName} line${lines === 1 ? "" : "s"} against the repo\u2026 ${grounding.toolCalls} tool call${grounding.toolCalls === 1 ? "" : "s"},`;
+        text = () => `checking ${reflections} reflection${reflections === 1 ? "" : "s"} and ${lines} ${memoryFileName} line${lines === 1 ? "" : "s"} against the repo\u2026 ${grounding.toolCalls} tool call${grounding.toolCalls === 1 ? "" : "s"},`;
       } else {
         text = () => STAGE_LABELS[stage];
       }
@@ -5410,49 +5423,43 @@ function groundProgress(status, grounding) {
     }
   };
 }
-async function applyBlockRevisions(pi, runtime, ctx, grounding, notify, status) {
-  if (grounding.blockRevisions.length === 0) return { rewritten: 0, removed: 0, status: "no changes" };
+async function applyLineRevisions(pi, runtime, ctx, grounding, notify, status) {
+  if (grounding.lineRevisions.length === 0) return { rewritten: 0, removed: 0, status: "no changes" };
   runtime.promoteInFlight = true;
   try {
     const entries = ctx.sessionManager.getBranch();
-    const built = buildGroundBlockPlan({
+    const built = buildGroundPromotePlan({
       target: grounding.target,
       reviewedLines: grounding.parsed.lines,
-      revisions: grounding.blockRevisions,
+      revisions: grounding.lineRevisions,
       folded: foldLedger(entries),
       sessionId: ctx.sessionManager.getSessionId?.(),
       promotedAt: (/* @__PURE__ */ new Date()).toISOString(),
       cwd: ctx.cwd
     });
-    const counts = { rewritten: grounding.blockRevisions.filter((r) => r.action === "rewrite").length, removed: grounding.blockRevisions.filter((r) => r.action === "remove").length };
+    const counts = { rewritten: grounding.lineRevisions.filter((r) => r.action === "rewrite").length, removed: grounding.lineRevisions.filter((r) => r.action === "remove").length };
     if (!built.ok) return { ...counts, status: `not applied: ${built.reason}` };
     const { plan } = built;
     const outcome = (status2) => ({ rewritten: built.rewritten, removed: built.removed, status: status2 });
-    const reasons = grounding.blockRevisions.map((revision) => `- [${revision.id}] ${revision.action}: ${revision.reason}`);
+    const reasons = grounding.lineRevisions.map((revision) => `- [${revision.id}] ${revision.action}: ${revision.reason}`);
     const staleText = grounding.staleText.map((item) => `- ${item.path}: "${item.excerpt}" \u2014 ${item.reason}`);
-    const preview = [
-      renderPromotePreview(plan, ctx.cwd, runtime.config.promoteMaxTokens, "Observational memory: /om:ground block preview"),
-      "",
-      "Evidence:",
-      ...reasons,
-      ...staleText.length > 0 ? ["", "Stale hand-written text (reported only, not edited):", ...staleText] : []
-    ].join("\n");
-    if (!ctx.hasUI || !ctx.ui) {
-      console.log(`${preview}
-
-/om:ground needs an interactive session to apply block changes; nothing was written.`);
-      return outcome("preview only");
-    }
-    ctx.ui.notify(preview, "info");
-    if (!await ctx.ui.confirm("Apply grounding to the promoted block?", promoteSummary(plan, ctx.cwd))) return outcome("declined");
-    if (compactionBusy(runtime)) {
-      return outcome("not applied: a compaction started meanwhile");
-    }
-    status.show(`Grounding: writing ${basename6(plan.target.memoryPath)} and .memory/\u2026`);
-    const result = await withConsolidationLock(runtime, notify, async () => {
-      const live = ctx.sessionManager.getBranch();
-      return applyPromotePlan(plan, live, foldLedger(live), (customType, data) => pi.appendEntry(customType, data), ctx.cwd);
-    }, "grounding the block");
+    const applied = await confirmAndApplyPlan(pi, runtime, ctx, notify, status, plan, {
+      ui: ctx.hasUI ? ctx.ui : void 0,
+      previewTitle: "Observational memory: /om:ground block preview",
+      previewDetails: [
+        "",
+        "Evidence:",
+        ...reasons,
+        ...staleText.length > 0 ? ["", "Stale hand-written text (reported only, not edited):", ...staleText] : []
+      ],
+      noUiNote: "/om:ground needs an interactive session to apply block changes; nothing was written.",
+      confirmTitle: "Apply grounding to the promoted block?",
+      statusLabel: "Grounding",
+      doing: "grounding the block"
+    });
+    if (applied.status === "busy") return outcome("not applied: a compaction started meanwhile");
+    if (applied.status !== "applied") return outcome(applied.status);
+    const { result } = applied;
     if (!result.ok) return outcome(`not applied: ${result.reason}`);
     debugLog("ground.block_applied", { rewritten: built.rewritten, removed: built.removed, memoryFilesWritten: result.memoryFilesWritten.length, memoryFilesRemoved: result.memoryFilesRemoved.length });
     return outcome(`applied to ${displayPath(plan.target.memoryPath, ctx.cwd)}`);
@@ -5490,7 +5497,7 @@ function registerGroundCommand(pi, runtime) {
         reviewed: false,
         reflectionsRetiredStale: 0,
         reflectionsRewritten: 0,
-        blockRevisions: [],
+        lineRevisions: [],
         staleText: []
       };
       const status = statusWidget(ctx, GROUND_STATUS_WIDGET);
@@ -5504,8 +5511,8 @@ function registerGroundCommand(pi, runtime) {
       };
       const complete = async () => {
         try {
-          const block = await applyBlockRevisions(pi, runtime, ctx, grounding, notify, status);
-          notify(renderGroundReport(request.report, grounding, block), "info");
+          const promoted = await applyLineRevisions(pi, runtime, ctx, grounding, notify, status);
+          notify(renderGroundReport(request.report, grounding, promoted), "info");
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           debugLog("ground.error", { errorMessage: message });
@@ -5664,7 +5671,7 @@ function promotedLine(cwd) {
     const raw = readPromotedMemory(target.memoryPath);
     if (raw === void 0) return [];
     const parsed = parsePromotedMemory(raw);
-    const tokens = blockTokens(parsed.lines.map((line) => line.raw.trim()));
+    const tokens = promotedLineTokens(parsed.lines.map((line) => line.raw.trim()));
     const path = relative2(cwd, target.memoryPath) || target.memoryPath;
     return [`Promoted: ${parsed.lines.length} line${parsed.lines.length === 1 ? "" : "s"} (~${tokens.toLocaleString()} tokens) in ${path}`];
   } catch {
