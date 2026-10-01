@@ -3181,7 +3181,7 @@ function debugSessionMetadata(ctx) {
 function maybeLaunchConsolidation(pi, runtime, ctx) {
   runtime.ensureConfig(ctx.cwd);
   if (runtime.config.passive === true) return void 0;
-  if (runtime.consolidationInFlight) return void 0;
+  if (runtime.consolidationInFlight || runtime.shutdownController.signal.aborted) return void 0;
   const entries = ctx.sessionManager.getBranch();
   if (!anyStageDue(entries, runtime, realContextTokens(ctx))) return void 0;
   const runId = `consolidation-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
@@ -3201,7 +3201,7 @@ function maybeLaunchConsolidation(pi, runtime, ctx) {
     ...sessionMetadata,
     runId
   }, async () => {
-    await runConsolidationPipeline(pi, runtime, consolidationCtx);
+    await runConsolidationPipeline(pi, runtime, consolidationCtx, { signal: runtime.shutdownController.signal });
   }));
 }
 function consolidationSignal(runtime) {
@@ -3886,6 +3886,12 @@ var Runtime = class {
   consolidationAbortController;
   compactInFlight = false;
   compactHookInFlight = false;
+  /**
+   * Aborted on `session_shutdown` (reload, session switch, exit): Pi invalidates this
+   * instance's ctx then, so a running pass can no longer write, and the next instance
+   * picks up the same uncovered entries.
+   */
+  shutdownController = new AbortController();
   /** One-shot /om:reflect request; the next compaction hook consumes it and runs a forced pass first. */
   reflectRequest;
   /** Context files from the latest `before_agent_start` snapshot or /om:reflect refresh; see hooks/project-context. */
@@ -4100,6 +4106,7 @@ var Runtime = class {
     if (phase === "reflector") this.lastReflectorError = message;
     if (phase === "review") this.lastReviewError = message;
     if (phase === "dropper") this.lastDropperError = message;
+    if (this.shutdownController.signal.aborted) return message;
     if (ctx.hasUI && ctx.ui)
       ctx.ui.notify(`Observational memory: ${phase} failed: ${formatNotifyError(message)}`, "warning");
     return message;
@@ -4113,7 +4120,7 @@ var Runtime = class {
         await work();
       } catch (error) {
         errorMessage = error instanceof Error ? error.message : String(error);
-        if (hasUI && ui)
+        if (hasUI && ui && !this.shutdownController.signal.aborted)
           ui.notify(`Observational memory: ${label} failed: ${formatNotifyError(errorMessage)}`, "warning");
       } finally {
         onFinally(errorMessage);
@@ -5093,6 +5100,7 @@ function registerRecallTool(pi) {
 // src/index.ts
 function observationalMemory(pi) {
   const runtime = new Runtime();
+  pi.on("session_shutdown", () => runtime.shutdownController.abort());
   registerProjectContextSnapshot(pi, runtime);
   registerConsolidationTrigger(pi, runtime, {
     afterIdleConsolidation: (ctx) => maybeTriggerCompaction(runtime, ctx)
