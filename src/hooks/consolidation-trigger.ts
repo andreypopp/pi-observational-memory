@@ -447,7 +447,7 @@ function debugSessionMetadata(ctx: ConsolidationCtx): { sessionId?: string; sess
 function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: ConsolidationCtx): Promise<void> | undefined {
 	runtime.ensureConfig(ctx.cwd);
 	if (runtime.config.passive === true) return undefined;
-	if (runtime.consolidationInFlight) return undefined;
+	if (runtime.consolidationInFlight || runtime.shutdownController.signal.aborted) return undefined;
 
 	const entries = ctx.sessionManager.getBranch() as Entry[];
 	if (!anyStageDue(entries, runtime, realContextTokens(ctx))) return undefined;
@@ -470,7 +470,7 @@ function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: Conso
 		...sessionMetadata,
 		runId,
 	}, async () => {
-		await runConsolidationPipeline(pi, runtime, consolidationCtx);
+		await runConsolidationPipeline(pi, runtime, consolidationCtx, { signal: runtime.shutdownController.signal });
 	}));
 }
 
