@@ -40,9 +40,9 @@ import {
 	type V3MemoryCustomType,
 } from "../session-ledger/index.js";
 
-export type ResolvedModel = Extract<ResolveResult, { ok: true }>;
+type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
-export type ConsolidationCtx = {
+type ConsolidationCtx = {
 	cwd: string;
 	hasUI: boolean;
 	ui?: { notify: (message: string, type?: "warning" | "info" | "error") => void };
@@ -93,7 +93,7 @@ type ReflectorStageResult = {
 };
 
 /** Local "YYYY-MM-DD HH:MM", the same shape as observation timestamps. */
-export function formatRecordedAt(timestamp: string | undefined): string | undefined {
+function formatRecordedAt(timestamp: string | undefined): string | undefined {
 	if (!timestamp) return undefined;
 	const d = new Date(timestamp);
 	return Number.isNaN(d.getTime()) ? undefined : fmtLocal(d);
@@ -195,7 +195,7 @@ function workerHeadersFor(ctx: ConsolidationCtx, resolved: ResolvedModel): Resol
 }
 
 /** Thinking level for the worker call: the fallback's or reflector model's own setting wins when that model is active. */
-export function workerThinkingLevel(runtime: Runtime, resolved: ResolvedModel) {
+function workerThinkingLevel(runtime: Runtime, resolved: ResolvedModel) {
 	if (resolved.reflectorModelUsed === true) {
 		return runtime.config.reflectorModel?.thinking ?? runtime.config.model?.thinking ?? "low";
 	}
@@ -262,13 +262,13 @@ function groundingReviewArgs(grounding: GroundingRequest, cwd: string): Groundin
 	};
 }
 
-export type ModelResolver = {
+type ModelResolver = {
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
 	resolveFallback: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 };
 
-export function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
+function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
 	let cached: ResolveResult | undefined;
 	// Once the fallback proves usable, keep it for the rest of the pass so later
 	// stages do not re-pay a known-broken primary.
@@ -352,7 +352,7 @@ export function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): Mode
  * is final. The last error thrown is what the caller sees, so the existing
  * stream-error classification and failure recording stay intact.
  */
-export async function runStageWithFallback<T>(
+async function runStageWithFallback<T>(
 	ctx: ConsolidationCtx,
 	stage: ConsolidationPhase,
 	resolved: ResolvedModel,

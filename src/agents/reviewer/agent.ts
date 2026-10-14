@@ -269,7 +269,14 @@ export async function runReflectionReview(args: RunReflectionReviewArgs): Promis
 	// Plain retirements are grouped by kind in first-seen order; kindless ones keep the pre-kind entry shape.
 	// A grounding review keeps one entry per id instead, each with its own reason.
 	const plainByKind = new Map<ReflectionRetirementKind | undefined, string[]>();
-	for (const { id, kind } of plainRetirements) plainByKind.set(kind, [...(plainByKind.get(kind) ?? []), id]);
+	for (const { id, kind } of plainRetirements) {
+		let ids = plainByKind.get(kind);
+		if (!ids) {
+			ids = [];
+			plainByKind.set(kind, ids);
+		}
+		ids.push(id);
+	}
 	const withReason = (target: string) => {
 		const reasons = reasonsByTarget.get(target);
 		return reasons ? { reason: reasons.join("; ") } : {};
