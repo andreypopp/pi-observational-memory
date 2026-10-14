@@ -78,6 +78,7 @@ function setup(args: {
 			throw new Error("resolveModel must not be called");
 		}),
 		ensureConfig: vi.fn(),
+		shutdownController: new AbortController(),
 	};
 	registerCompactionHook(pi as any, runtime as any);
 	if (!handler) throw new Error("compaction handler was not registered");
@@ -93,7 +94,7 @@ function setup(args: {
 		branchEntries: args.entries,
 		reason,
 		willRetry: false,
-		signal: undefined,
+		signal: new AbortController().signal,
 	}, ctx);
 	return { pi, runtime, ctx, run };
 }

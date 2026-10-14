@@ -1541,6 +1541,58 @@ describe("reflection review run", () => {
 		expect(mockAgents.runDropper).toHaveBeenCalledWith(expect.objectContaining({ reflections: [replacement] }));
 	});
 
+	it("writes no review decisions when the idle run is aborted after the reviewer collected them", async () => {
+		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		const { fireAgentSettled, fireAgentStart, runLaunchedWork, pi, ctx } = setup({ entries: reviewEntries(), observeAfterTokens: 999, consolidateWhenIdle: true });
+		// The reviewer returns the decisions it collected after its stream ends on the abort.
+		mockAgents.runReflectionReview.mockImplementationOnce(async () => {
+			fireAgentStart();
+			return reviewResult;
+		});
+
+		fireAgentSettled();
+		await runLaunchedWork();
+
+		expect(pi.appendEntry.mock.calls).toEqual([[OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }]]);
+		expect(mockAgents.runDropper).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("failed"), "warning");
+	});
+
+	it("writes no review decisions when the caller's signal aborts during the review", async () => {
+		const caller = new AbortController();
+		mockAgents.runReflectionReview.mockImplementationOnce(async () => {
+			caller.abort();
+			return { replacements: [], retirements: [{ reflectionIds: ["ffffffffffff"] }] };
+		});
+		const { pi, runtime, ctx } = setup({ entries: reviewEntries(), observeAfterTokens: 999, reflectAfterTokens: 999 });
+
+		await runConsolidationPipeline(pi as any, runtime as any, ctx as any, { forceReflection: true, signal: caller.signal });
+
+		expect(mockAgents.runReflectionReview).toHaveBeenCalledTimes(1);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(mockAgents.runDropper).not.toHaveBeenCalled();
+	});
+
+	it("neither announces nor starts the review when the caller's signal aborts while its model resolves", async () => {
+		const caller = new AbortController();
+		const onProgress = vi.fn();
+		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		const { pi, runtime, ctx } = setup({ entries: reviewEntries(), observeAfterTokens: 999, reflectAfterTokens: 999 });
+		// Crystallize's record is the last write before the review resolves its model.
+		const append = pi.appendEntry.getMockImplementation()!;
+		pi.appendEntry.mockImplementation((customType: string, data: unknown) => {
+			const id = append(customType, data);
+			caller.abort();
+			return id;
+		});
+
+		await runConsolidationPipeline(pi as any, runtime as any, ctx as any, { forceReflection: true, signal: caller.signal, onProgress });
+
+		expect(mockAgents.runReflectionReview).not.toHaveBeenCalled();
+		expect(onProgress).not.toHaveBeenCalledWith("review", expect.anything());
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("reflection review running"), "info");
+	});
+
 	it("keeps crystallize output and still runs the dropper when the review fails", async () => {
 		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
 		mockAgents.runReflectionReview.mockRejectedValueOnce(new Error("review exploded"));

@@ -89,6 +89,7 @@ function setup(args: {
 			? { ok: false, reason: "no model" }
 			: { ok: true, model: { provider: "gtr7", id: "memory", contextWindow: 65536 }, apiKey: "key" })),
 		ensureConfig: vi.fn(),
+		shutdownController: new AbortController(),
 	};
 	registerCompactionHook(pi as any, runtime as any);
 	if (!handler) throw new Error("compaction handler was not registered");
@@ -162,6 +163,48 @@ describe("compaction hook synchronous catch-up", () => {
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
 		expect(ctx.ui.notify).toHaveBeenCalledWith("Observational memory: catch-up observer failed: Connection error.", "warning");
+	});
+
+	it("writes nothing and stays quiet when the session shuts down during catch-up", async () => {
+		const gapObs = observation("cccccccccccc", { sourceEntryIds: ["t1", "a2"], tokenCount: 12 });
+		const { run, pi, runtime, ctx } = setup({ entries: laggingBranch() });
+		let workerAborted = false;
+		mockAgents.runObserver.mockImplementationOnce(async (args: { signal: AbortSignal }) => {
+			runtime.shutdownController.abort();
+			workerAborted = args.signal.aborted;
+			return [gapObs];
+		});
+
+		const result = await run("u2");
+
+		expect(workerAborted).toBe(true);
+		expect(result).toBeUndefined();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+		expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("before compacting"), "info");
+	});
+
+	it("does not report a catch-up failure after the session shuts down", async () => {
+		const { run, pi, runtime, ctx } = setup({ entries: laggingBranch() });
+		mockAgents.runObserver.mockImplementationOnce(async () => {
+			runtime.shutdownController.abort();
+			throw new Error("aborted");
+		});
+
+		await run("u2");
+
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("failed"), "warning");
+	});
+
+	it("does not start catch-up after the session shuts down", async () => {
+		const { run, runtime } = setup({ entries: laggingBranch() });
+		runtime.shutdownController.abort();
+
+		await run("u2");
+
+		expect(runtime.resolveModel).not.toHaveBeenCalled();
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
 	});
 
 	it("covers one chunk when the chunk cap stops it, then retains the rest", async () => {

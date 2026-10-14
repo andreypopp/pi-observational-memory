@@ -20,6 +20,7 @@ function setup(runtimeOverrides: Record<string, unknown> = {}) {
 	const runtime = {
 		config: { passive: false, compactAfterTokens: 1 },
 		ensureConfig: vi.fn(),
+		shutdownController: new AbortController(),
 		compactInFlight: false,
 		compactHookInFlight: false,
 		consolidationPromise: null as Promise<void> | null,
@@ -121,6 +122,39 @@ describe("/om:reflect", () => {
 			expect(report).toContain("Pi had nothing to compact yet");
 		},
 	);
+
+	it("sends no report when the session shuts down during a pass without a cut", async () => {
+		const { run, ctx, runtime, compactCalls } = setup();
+		const launchConsolidationTask = vi.fn(async () => {
+			runtime.shutdownController.abort();
+		});
+		Object.assign(runtime, { launchConsolidationTask });
+
+		await run();
+		const notifications = ctx.ui.notify.mock.calls.length;
+		await compactCalls[0].onError(new Error("Nothing to compact (session too small)"));
+
+		expect(launchConsolidationTask).toHaveBeenCalledTimes(1);
+		expect(runtime.compactInFlight).toBe(false);
+		expect(ctx.ui.notify.mock.calls.length).toBe(notifications);
+	});
+
+	it("sends no failure when the session shuts down and the pass without a cut throws", async () => {
+		const { run, ctx, runtime, compactCalls } = setup();
+		Object.assign(runtime, {
+			launchConsolidationTask: vi.fn(async () => {
+				runtime.shutdownController.abort();
+				throw new Error("stopped");
+			}),
+		});
+
+		await run();
+		const notifications = ctx.ui.notify.mock.calls.length;
+		await compactCalls[0].onError(new Error("Nothing to compact (session too small)"));
+
+		expect(runtime.compactInFlight).toBe(false);
+		expect(ctx.ui.notify.mock.calls.length).toBe(notifications);
+	});
 
 	it("reports other rejections before the hook runs as failures without running the pass", async () => {
 		const launchConsolidationTask = vi.fn(async () => undefined);

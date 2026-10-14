@@ -478,14 +478,14 @@ function consolidationSignal(runtime: Runtime): AbortSignal | undefined {
 	return runtime.consolidationAbortController?.signal;
 }
 
-function wasAborted(runtime: Runtime): boolean {
-	return consolidationSignal(runtime)?.aborted === true;
-}
-
 /** Workers stop on the run's own abort and on the caller's signal (the compaction's, for /om:reflect). */
 function workerSignal(runtime: Runtime, options: ConsolidationOptions): AbortSignal | undefined {
 	const signals = [consolidationSignal(runtime), options.signal].filter((signal): signal is AbortSignal => signal !== undefined);
 	return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+}
+
+function wasAborted(runtime: Runtime, options: ConsolidationOptions): boolean {
+	return workerSignal(runtime, options)?.aborted === true;
 }
 
 export async function runConsolidationPipeline(
@@ -502,11 +502,11 @@ export async function runConsolidationPipeline(
 		const observerOutcome = await runObserverStage(pi, runtime, ctx, resolver, options);
 		if (observerOutcome === "abort") return;
 	} catch (error) {
-		if (wasAborted(runtime)) return;
+		if (wasAborted(runtime, options)) return;
 		debugLog("observer.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "observer", error) });
 		return;
 	}
-	if (wasAborted(runtime)) return;
+	if (wasAborted(runtime, options)) return;
 
 	runtime.consolidationPhase = "reflector";
 	options.onProgress?.("reflector");
@@ -515,18 +515,18 @@ export async function runConsolidationPipeline(
 		reflectorResult = await runReflectorStage(pi, runtime, ctx, resolver, options);
 		if (reflectorResult.outcome === "abort") return;
 	} catch (error) {
-		if (wasAborted(runtime)) return;
+		if (wasAborted(runtime, options)) return;
 		debugLog("reflector.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "reflector", error) });
 		return;
 	}
-	if (wasAborted(runtime)) return;
+	if (wasAborted(runtime, options)) return;
 
 	runtime.consolidationPhase = "dropper";
 	options.onProgress?.("dropper");
 	try {
 		await runDropperStage(pi, runtime, ctx, resolver, reflectorResult.sameRunReflections, reflectorResult.effectiveReflectionCoverageId, options);
 	} catch (error) {
-		if (wasAborted(runtime)) return;
+		if (wasAborted(runtime, options)) return;
 		debugLog("dropper.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "dropper", error) });
 	}
 }
@@ -568,7 +568,7 @@ async function runObserverStage(
 	// derives from the resolved model's context window.
 	const resolved = await resolver.resolve("observer");
 	if (!resolved) return "abort";
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, options)) {
 		debugLog("observer.aborted", {});
 		return "abort";
 	}
@@ -645,7 +645,7 @@ async function runObserverStage(
 			modelRegistry: ctx.modelRegistry,
 		}), workerSignal(runtime, options));
 	} catch (error) {
-		if (wasAborted(runtime)) {
+		if (wasAborted(runtime, options)) {
 			debugLog("observer.aborted", { coversUpToId });
 			return "abort";
 		}
@@ -657,7 +657,7 @@ async function runObserverStage(
 		}
 		throw error;
 	}
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, options)) {
 		debugLog("observer.aborted", { coversUpToId });
 		return "abort";
 	}
@@ -711,7 +711,7 @@ async function runReflectorStage(
 	);
 	const resolved = await resolver.resolve("reflector");
 	if (!resolved) return { outcome: "abort", sameRunReflections: [] };
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, options)) {
 		debugLog("reflector.aborted", {});
 		return { outcome: "abort", sameRunReflections: [] };
 	}
@@ -741,7 +741,7 @@ async function runReflectorStage(
 			modelRegistry: ctx.modelRegistry,
 		});
 	}, workerSignal(runtime, options));
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, options)) {
 		debugLog("reflector.aborted", {});
 		return { outcome: "abort", sameRunReflections: [] };
 	}
@@ -790,7 +790,7 @@ async function runReviewStep(
 	// A grounding pass also checks the project instructions, so it runs with no active reflections too.
 	if (folded.activeReflections.length === 0 && !(grounding && projectFiles.files.length > 0)) return undefined;
 	const resolved = await resolver.resolve("reflector");
-	if (!resolved) return undefined;
+	if (!resolved || wasAborted(runtime, options)) return undefined;
 
 	const recordedAt = new Map<string, string>();
 	for (const [id, timestamp] of folded.reflectionRecordedAt) {
@@ -833,7 +833,7 @@ async function runReviewStep(
 			...(grounding ? { grounding: groundingReviewArgs(grounding, ctx.cwd) } : {}),
 		}), workerSignal(runtime, options));
 	} catch (error) {
-		if (wasAborted(runtime)) return undefined;
+		if (wasAborted(runtime, options)) return undefined;
 		debugLog("reflector.review_error", {
 			errorMessage: runtime.recordConsolidationStageError(ctx, "review", error),
 			elapsedMs: Date.now() - startedAt,
@@ -842,8 +842,8 @@ async function runReviewStep(
 	} finally {
 		runtime.consolidationPhase = "reflector";
 	}
-	// A cancelled grounding pass writes nothing further.
-	if (grounding && options.signal?.aborted) return undefined;
+	// An aborted reviewer still returns the decisions it collected; a cancelled pass writes none of them.
+	if (wasAborted(runtime, options)) return undefined;
 	if (grounding && result) {
 		if (result.grounding) {
 			grounding.reviewed = true;
@@ -932,7 +932,7 @@ async function runDropperStage(
 	);
 	const resolved = await resolver.resolve("dropper");
 	if (!resolved) return "abort";
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, options)) {
 		debugLog("dropper.aborted", {});
 		return "abort";
 	}
@@ -965,7 +965,7 @@ async function runDropperStage(
 			modelRegistry: ctx.modelRegistry,
 		});
 	}, workerSignal(runtime, options));
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, options)) {
 		debugLog("dropper.aborted", {});
 		return "abort";
 	}

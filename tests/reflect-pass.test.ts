@@ -15,7 +15,7 @@ vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.ru
 vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDropper }));
 vi.mock("../src/agents/reviewer/agent.js", () => ({ runReflectionReview: mockAgents.runReflectionReview }));
 
-import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
+import { registerCompactionHook, runReflectPass } from "../src/hooks/compaction-hook.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
 import { emptyReflectReport, type ReflectRequest } from "../src/reflect-report.js";
 import {
@@ -81,6 +81,7 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 		lastReviewError: undefined as string | undefined,
 		lastDropperError: undefined as string | undefined,
 		ensureConfig: vi.fn(),
+		shutdownController: new AbortController(),
 		resolveModel: vi.fn(async () => ({ ok: true, model: { reasoning: true }, apiKey: "key" })),
 		resolveFallbackModel: vi.fn(async () => ({ ok: false, reason: "no fallback model configured" })),
 		resolveReflectorModel: vi.fn(async () => ({ ok: false, reason: "no reflector model configured" })),
@@ -111,7 +112,8 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 		modelRegistry: {},
 		sessionManager: { getBranch: () => entries, getSessionId: () => "session-1" },
 	};
-	const signal = new AbortController().signal;
+	const compaction = new AbortController();
+	const signal = compaction.signal;
 	const compact = (firstKeptEntryId: string) => handlers.session_before_compact!({
 		preparation: { firstKeptEntryId, tokensBefore: 123 },
 		branchEntries: [...entries],
@@ -122,7 +124,7 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 		runtime.reflectRequest = request;
 		return request;
 	};
-	return { pi, runtime, ctx, signal, compact, requestReflect, turnEnd: () => handlers.turn_end!(undefined, ctx), getEntries: () => entries };
+	return { pi, runtime, ctx, compaction, compact, requestReflect, turnEnd: () => handlers.turn_end!(undefined, ctx), getEntries: () => entries };
 }
 
 const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 5 });
@@ -157,11 +159,16 @@ describe("/om:reflect forced pass in the compaction hook", () => {
 			textCustomMessage("raw-2", "bbbb"),
 			textCustomMessage("raw-3", "cccc"),
 		];
-		const { compact, requestReflect, pi, signal } = setup({ entries, observationsPoolTargetTokens: 1 });
+		const { compact, requestReflect, pi, compaction } = setup({ entries, observationsPoolTargetTokens: 1 });
 		const request = requestReflect();
 
 		const result = await compact("raw-2");
 
+		// Every worker gets one signal that follows the compaction's signal.
+		const signal = mockAgents.runObserver.mock.calls[0][0].signal as AbortSignal;
+		expect(signal.aborted).toBe(false);
+		compaction.abort();
+		expect(signal.aborted).toBe(true);
 		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({ allowedSourceEntryIds: ["raw-1", "raw-2"], signal }));
 		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ signal }));
 		expect(mockAgents.runReflectionReview).toHaveBeenCalledWith(expect.objectContaining({ signal, maxTurns: 9 }));
@@ -282,6 +289,32 @@ describe("/om:reflect forced pass in the compaction hook", () => {
 		await expect(compact("raw-1")).resolves.toBeUndefined();
 		expect(request.report.after).toBeUndefined();
 		expect(runtime.compactHookInFlight).toBe(false);
+	});
+
+	it("stops a forced pass that does not compact when the session shuts down", async () => {
+		const { pi, runtime, ctx } = setup({ entries: [textCustomMessage("raw-1", "aaaa")] });
+		let workerAborted = false;
+		mockAgents.runObserver.mockImplementationOnce(async (args: { signal: AbortSignal }) => {
+			runtime.shutdownController.abort();
+			workerAborted = args.signal.aborted;
+			return [obsA];
+		});
+
+		await runReflectPass(pi as any, runtime as any, ctx as any, { report: emptyReflectReport() });
+
+		expect(workerAborted).toBe(true);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(mockAgents.runReflector).not.toHaveBeenCalled();
+	});
+
+	it("does not start a forced pass after the session shuts down", async () => {
+		const { pi, runtime, ctx } = setup({ entries: [textCustomMessage("raw-1", "aaaa")] });
+		runtime.shutdownController.abort();
+
+		await runReflectPass(pi as any, runtime as any, ctx as any, { report: emptyReflectReport() });
+
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
 	});
 
 	it("leaves compactions without a request unchanged", async () => {
