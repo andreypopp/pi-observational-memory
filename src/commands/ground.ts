@@ -1,6 +1,4 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { runReflectPass } from "../hooks/compaction-hook.js";
-import { refreshProjectContextFromCommand } from "../hooks/project-context.js";
 import {
 	emptyReflectReport,
 	instructionLine,
@@ -10,9 +8,8 @@ import {
 	type PassStage,
 	type ReflectRequest,
 } from "../reflect-report.js";
-import { compactionBusy, type Runtime } from "../runtime.js";
-import { commandNotify } from "./notify.js";
-import { isNothingToCompact, parseInstruction } from "./reflect.js";
+import type { Runtime } from "../runtime.js";
+import { runForcedMemoryCommand } from "./forced-memory.js";
 import { statusWidget, type StatusWidget } from "./status-widget.js";
 
 export const GROUND_STATUS_WIDGET = "om-ground";
@@ -81,82 +78,32 @@ export function registerGroundCommand(pi: ExtensionAPI, runtime: Runtime): void 
 	pi.registerCommand("om:ground", {
 		description: "Check memory against the repository, then compact with a full memory fold; optional text is an instruction for the pass",
 		handler: async (args, ctx: ExtensionCommandContext) => {
-			runtime.ensureConfig(ctx.cwd);
-			const notify = commandNotify(ctx);
-
-			// Pi's compact() aborts a running turn first.
-			if (!ctx.isIdle()) {
-				notify("Observational memory: wait until the agent finishes its turn, then run /om:ground again", "warning");
-				return;
-			}
-			if (compactionBusy(runtime)) {
-				notify("Observational memory: a compaction is already running; try /om:ground again when it finishes", "warning");
-				return;
-			}
-			const instruction = parseInstruction(args);
-
-			// Holding compactInFlight keeps the auto-compaction trigger quiet until this compaction ends.
-			runtime.compactInFlight = true;
-			if (runtime.consolidationPromise) {
-				notify("Observational memory: waiting for running memory workers before grounding", "info");
-				await runtime.consolidationPromise.catch(() => undefined);
-			}
-			refreshProjectContextFromCommand(runtime, ctx);
-			const grounding: GroundingRequest = {
-				toolCalls: 0,
-				reviewed: false,
-				reflectionsRetiredStale: 0,
-				reflectionsRewritten: 0,
-				staleText: [],
-			};
-			const progress = groundProgress(statusWidget(ctx, GROUND_STATUS_WIDGET), grounding);
-			const request: ReflectRequest = { report: emptyReflectReport(), ...(instruction ? { instruction } : {}), grounding, onProgress: progress.stage };
-			runtime.reflectRequest = request;
-			const finish = () => {
-				progress.stop();
-				if (runtime.reflectRequest === request) runtime.reflectRequest = undefined;
-				runtime.compactInFlight = false;
-			};
-			const complete = () => notify(renderGroundReport(request.report, grounding, instruction), "info");
-			notify(
-				[
-					"Observational memory: grounding — checking memory against the repository, then compacting. This can take 5-15 minutes on a large session; the session shows compacting meanwhile and new prompts wait. Esc cancels.",
-					...instructionLine(instruction),
-				].join("\n"),
-				"info",
-			);
-
-			// Not awaited: compact() reports through these callbacks.
-			ctx.compact({
-				onComplete: () => {
-					finish();
-					complete();
-				},
-				onError: async (error: Error) => {
-					if (!request.report.started && isNothingToCompact(error)) {
-						// No cut to fold into, but the pass can still run; it is bounded by groundMaxTurns and the bash timeout.
-						if (runtime.reflectRequest === request) runtime.reflectRequest = undefined;
-						progress.useSpinner();
-						try {
-							request.report.uncompacted = true;
-							await runReflectPass(pi, runtime, ctx, request);
-						} catch (passError) {
-							finish();
-							if (runtime.shutdownController.signal.aborted) return;
-							const message = passError instanceof Error ? passError.message : String(passError);
-							notify(`Observational memory: /om:ground failed: ${message}`, "error");
-							return;
-						}
-						finish();
-						if (!runtime.shutdownController.signal.aborted) complete();
-						return;
-					}
-					finish();
-					if (error.message === "Compaction cancelled") {
-						notify("Observational memory: /om:ground was cancelled; nothing further was written", "warning");
-						return;
-					}
-					notify(`Observational memory: /om:ground failed: ${error.message}`, "error");
+			await runForcedMemoryCommand(pi, runtime, ctx, args, {
+				command: "om:ground",
+				waitingMessage: "Observational memory: waiting for running memory workers before grounding",
+				cancelledMessage: "Observational memory: /om:ground was cancelled; nothing further was written",
+				prepare: (notify, instruction) => {
+					const grounding: GroundingRequest = {
+						toolCalls: 0,
+						reviewed: false,
+						reflectionsRetiredStale: 0,
+						reflectionsRewritten: 0,
+						staleText: [],
+					};
+					const progress = groundProgress(statusWidget(ctx, GROUND_STATUS_WIDGET), grounding);
+					const request: ReflectRequest = { report: emptyReflectReport(), ...(instruction ? { instruction } : {}), grounding, onProgress: progress.stage };
+					return {
+						request,
+						progress,
+						start: () => notify(
+							[
+								"Observational memory: grounding — checking memory against the repository, then compacting. This can take 5-15 minutes on a large session; the session shows compacting meanwhile and new prompts wait. Esc cancels.",
+								...instructionLine(instruction),
+							].join("\n"),
+							"info",
+						),
+						report: () => notify(renderGroundReport(request.report, grounding, instruction), "info"),
+					};
 				},
 			});
 		},

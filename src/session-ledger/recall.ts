@@ -250,9 +250,12 @@ export function recallMemorySources(entries: Entry[], memoryId: string): RecallR
 	}
 
 	const recalledObservations = Array.from(recalledByKey.values());
-	const reflectionsById = new Map<string, Reflection>();
-	for (const { reflection } of indexedReflections) {
-		if (!reflectionsById.has(reflection.id)) reflectionsById.set(reflection.id, reflection);
+	let reflectionsById: Map<string, Reflection> | undefined;
+	if (reflectionMatches.some(({ reflection }) => reflection.replaces?.length)) {
+		reflectionsById = new Map();
+		for (const { reflection } of indexedReflections) {
+			if (!reflectionsById.has(reflection.id)) reflectionsById.set(reflection.id, reflection);
+		}
 	}
 	const recalledReflections: RecalledReflection[] = reflectionMatches.map(({ reflection, entryId, recordIndex }) => {
 		const replacedIds = uniqueStrings(reflection.replaces ?? []);
@@ -269,10 +272,10 @@ export function recallMemorySources(entries: Entry[], memoryId: string): RecallR
 			...(retirementKind ? { retirementKind } : {}),
 			...(retirementReason ? { retirementReason } : {}),
 			replacedReflections: replacedIds.flatMap((id) => {
-				const replaced = reflectionsById.get(id);
+				const replaced = reflectionsById?.get(id);
 				return replaced ? [replaced] : [];
 			}),
-			missingReplacedReflectionIds: replacedIds.filter((id) => !reflectionsById.has(id)),
+			missingReplacedReflectionIds: replacedIds.filter((id) => !reflectionsById?.has(id)),
 		};
 	});
 	const sourceEntries = uniqueById(recalledObservations.flatMap((match) => match.sourceEntries));
