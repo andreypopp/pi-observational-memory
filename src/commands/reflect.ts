@@ -63,8 +63,9 @@ export function registerReflectCommand(pi: ExtensionAPI, runtime: Runtime): void
 						try {
 							request.report.uncompacted = true;
 							await runReflectPass(pi, runtime, ctx, request);
-							notify(renderReflectReport(request.report, instruction), "info");
+							if (!runtime.shutdownController.signal.aborted) notify(renderReflectReport(request.report, instruction), "info");
 						} catch (passError) {
+							if (runtime.shutdownController.signal.aborted) return;
 							const message = passError instanceof Error ? passError.message : String(passError);
 							notify(`Observational memory: /om:reflect failed: ${message}`, "error");
 						} finally {

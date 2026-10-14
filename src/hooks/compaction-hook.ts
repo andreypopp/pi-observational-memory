@@ -49,9 +49,11 @@ export async function runReflectPass(
 	request: ReflectRequest,
 	cut?: { firstKeptEntryId: string; signal: AbortSignal },
 ): Promise<void> {
+	const signal = cut ? AbortSignal.any([cut.signal, runtime.shutdownController.signal]) : runtime.shutdownController.signal;
 	request.report.started = true;
 	request.report.before = memorySize(visibleProjection(ctx.sessionManager.getBranch() as Entry[]));
 	if (runtime.consolidationPromise) await runtime.consolidationPromise.catch(() => undefined);
+	if (signal.aborted) return;
 	const debugContext = {
 		enabled: runtime.config.debugLog === true,
 		cwd: ctx.cwd,
@@ -66,7 +68,7 @@ export async function runReflectPass(
 			forceObservation: true,
 			forceReflection: true,
 			coverageLimitId: cut?.firstKeptEntryId,
-			signal: cut?.signal,
+			signal,
 			report: request.report,
 			...(request.instruction ? { instruction: request.instruction } : {}),
 			...(request.grounding ? { grounding: request.grounding } : {}),
@@ -201,11 +203,14 @@ function debugContext(runtime: Runtime, ctx: ExtensionContext): DebugLogContext 
 async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEvent, ctx: ExtensionContext, runtime: Runtime) {
 	const { preparation, branchEntries } = event;
 	const { firstKeptEntryId, tokensBefore } = preparation;
+	const signal = AbortSignal.any([event.signal, runtime.shutdownController.signal]);
+	if (signal.aborted) return undefined;
 	// Consume the one-shot /om:reflect request before any await so no later compaction repeats it.
 	const reflectRequest = runtime.reflectRequest;
 	runtime.reflectRequest = undefined;
 	if (reflectRequest) {
-		await runReflectPass(pi, runtime, ctx, reflectRequest, { firstKeptEntryId, signal: event.signal });
+		await runReflectPass(pi, runtime, ctx, reflectRequest, { firstKeptEntryId, signal });
+		if (signal.aborted) return undefined;
 		reflectRequest.onProgress?.("fold");
 	}
 	// The forced pass appended ledger entries, so fold the live branch rather than the event snapshot.
@@ -233,8 +238,9 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 			entries,
 			gap: resolution.gap,
 			maxChunks: runtime.config.compactionCatchUpMaxChunks,
-			signal: event.signal,
+			signal,
 		});
+		if (signal.aborted) return undefined;
 		debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
 		if (catchUp.chunksRecorded > 0) {
 			entries = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? entries;

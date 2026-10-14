@@ -49,6 +49,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 	const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
 	const result: CatchUpResult = { chunksRecorded: 0 };
 	if (maxChunks <= 0) return result;
+	if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 
 	const resolved = await runtime.resolveModel({
 		model: ctx.model,
@@ -56,6 +57,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 		hasUI: ctx.hasUI,
 		ui: ctx.ui,
 	});
+	if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 	if (!resolved.ok) {
 		debugLog("compaction.catch_up.model_unavailable", { reason: resolved.reason });
 		return { ...result, stoppedBecause: "model_unavailable" };
@@ -113,6 +115,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 			if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
 			return { ...result, stoppedBecause: "error" };
 		}
+		if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 
 		const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : undefined;
 		if (!data) {

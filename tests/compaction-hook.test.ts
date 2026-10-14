@@ -35,6 +35,7 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 			throw new Error("resolveModel must not be called");
 		}),
 		ensureConfig: vi.fn(),
+		shutdownController: new AbortController(),
 	};
 	registerCompactionHook(pi as any, runtime as any);
 	if (!handler) throw new Error("compaction handler was not registered");
@@ -47,7 +48,7 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 	const run = (firstKeptEntryId = args.entries.at(-1)?.id ?? "missing") => handler!({
 		preparation: { firstKeptEntryId, tokensBefore: 123 },
 		branchEntries: args.entries,
-		signal: undefined,
+		signal: new AbortController().signal,
 	}, ctx);
 	return { pi, runtime, ctx, run };
 }

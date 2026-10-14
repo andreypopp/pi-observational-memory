@@ -264,6 +264,20 @@ describe("/om:ground", () => {
 		expect(events.at(-1)).toBe(`hide ${GROUND_STATUS_WIDGET}`);
 	});
 
+	it("sends no report when the session shuts down during a pass without a cut", async () => {
+		const { run, runtime, ctx } = setup({ mode: "nothing-to-compact" });
+		mockAgents.runObserver.mockImplementationOnce(async () => {
+			runtime.shutdownController.abort();
+			return undefined;
+		});
+		await run();
+
+		expect(mockAgents.runReflectionReview).not.toHaveBeenCalled();
+		const messages = ctx.ui.notify.mock.calls.map((call: any[]) => String(call[0]));
+		expect(messages).toHaveLength(1);
+		expect(messages[0]).toContain("grounding — checking memory");
+	});
+
 	it("reports a cancelled compaction", async () => {
 		const { run, runtime, ctx } = setup({ mode: "cancelled" });
 		await run();

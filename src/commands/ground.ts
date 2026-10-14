@@ -142,12 +142,13 @@ export function registerGroundCommand(pi: ExtensionAPI, runtime: Runtime): void 
 							await runReflectPass(pi, runtime, ctx, request);
 						} catch (passError) {
 							finish();
+							if (runtime.shutdownController.signal.aborted) return;
 							const message = passError instanceof Error ? passError.message : String(passError);
 							notify(`Observational memory: /om:ground failed: ${message}`, "error");
 							return;
 						}
 						finish();
-						complete();
+						if (!runtime.shutdownController.signal.aborted) complete();
 						return;
 					}
 					finish();
