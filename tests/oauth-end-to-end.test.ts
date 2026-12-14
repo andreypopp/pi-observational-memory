@@ -24,46 +24,35 @@ const OAUTH_TOKEN = `Bearer ${OAUTH_ACCESS_TOKEN}`;
 
 type RecordedRequest = { headers: Record<string, string | undefined>; body: any };
 
-function sse(events: Array<[string, unknown]>): string {
-	return events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join("");
-}
-
+// Kimi Coding uses OpenAI Chat Completions, not Anthropic Messages (Pi #10720).
 function toolUseStream(toolInput: unknown): string {
-	return sse([
-		["message_start", {
-			type: "message_start",
-			message: {
-				id: "msg_e2e",
-				type: "message",
-				role: "assistant",
-				model: "om-e2e",
-				content: [],
-				stop_reason: null,
-				stop_sequence: null,
-				usage: { input_tokens: 12, output_tokens: 0 },
-			},
-		}],
-		["content_block_start", {
-			type: "content_block_start",
-			index: 0,
-			content_block: { type: "tool_use", id: "toolu_e2e", name: "record_observations", input: {} },
-		}],
-		["content_block_delta", {
-			type: "content_block_delta",
-			index: 0,
-			delta: { type: "input_json_delta", partial_json: JSON.stringify(toolInput) },
-		}],
-		["content_block_stop", { type: "content_block_stop", index: 0 }],
-		["message_delta", {
-			type: "message_delta",
-			delta: { stop_reason: "tool_use", stop_sequence: null },
-			usage: { output_tokens: 30 },
-		}],
-		["message_stop", { type: "message_stop" }],
-	]);
+	const chunks = [
+		{
+			choices: [{
+				index: 0,
+				delta: {
+					role: "assistant",
+					tool_calls: [{
+						index: 0,
+						id: "call_e2e",
+						type: "function",
+						function: { name: "record_observations", arguments: JSON.stringify(toolInput) },
+					}],
+				},
+				finish_reason: null,
+			}],
+		},
+		{
+			choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+			usage: { prompt_tokens: 12, completion_tokens: 30, total_tokens: 42 },
+		},
+	];
+	return chunks.map((chunk) => `data: ${JSON.stringify({
+		id: "chatcmpl_e2e", object: "chat.completion.chunk", created: 0, model: "om-e2e", ...chunk,
+	})}\n\n`).join("") + "data: [DONE]\n\n";
 }
 
-async function startMockAnthropic(requests: RecordedRequest[]): Promise<{ server: Server; baseUrl: string }> {
+async function startMockChatCompletions(requests: RecordedRequest[]): Promise<{ server: Server; baseUrl: string }> {
 	const server = createServer((req, res) => {
 		const chunks: Buffer[] = [];
 		req.on("data", (chunk) => chunks.push(chunk));
@@ -121,15 +110,15 @@ afterEach(async () => {
 describe("OAuth provider end-to-end consolidation", () => {
 	it("records observations using headers-only OAuth auth on a real model request", async () => {
 		const requests: RecordedRequest[] = [];
-		const { server, baseUrl } = await startMockAnthropic(requests);
+		const { server, baseUrl } = await startMockChatCompletions(requests);
 		activeServer = server;
 
 		const model = {
 			id: "om-e2e",
 			name: "OAuth E2E",
-			api: "anthropic-messages",
+			api: "openai-completions",
 			provider: "kimi-coding",
-			baseUrl,
+			baseUrl: `${baseUrl}/v1`,
 			reasoning: false,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -172,7 +161,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 
 		// The observation reached the session ledger; nothing was skipped.
 		const recorded = appended.filter((entry) => entry.customType === OM_OBSERVATIONS_RECORDED);
-		expect(recorded).toHaveLength(1);
+		expect(recorded, notices.join(" | ")).toHaveLength(1);
 		expect(recorded[0].data.observations[0].content).toContain("OAuth provider");
 		expect(recorded[0].data.coversUpToId).toBe("raw-1");
 		expect(notices.filter((message) => message.includes("skipped"))).toEqual([]);
@@ -182,7 +171,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 			"",
 			"── OAuth consolidation transcript ─────────────────────────────",
 			`resolved auth        : apiKey=<none> headers.Authorization=${OAUTH_TOKEN}`,
-			`provider request     : POST ${baseUrl}/v1/messages`,
+			`provider request     : POST ${baseUrl}/v1/chat/completions`,
 			`request authorization: ${requests[0].headers.authorization}`,
 			`request x-api-key    : ${requests[0].headers["x-api-key"] ?? "<none>"}`,
 			`ledger entry         : ${recorded[0].customType} coversUpToId=${recorded[0].data.coversUpToId}`,
