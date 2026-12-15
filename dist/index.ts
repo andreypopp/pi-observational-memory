@@ -5107,6 +5107,7 @@ function serializeSourceAddressedBranchEntries(entries, options = {}) {
   const sourceEntryIds = [];
   const truncatedSourceEntryIds = [];
   let estimatedTokens = 0;
+  let budgetLimited = false;
   for (const entry of entries) {
     if (!entry.id || !isSourceRenderableEntry(entry)) continue;
     const rendered = serializeBranchEntries([entry]);
@@ -5118,6 +5119,7 @@ ${rendered}`;
     const blockTokens = estimateStringTokens(`${separator}${block}`);
     const maxTokens = options.maxTokens;
     if (maxTokens !== void 0 && estimatedTokens + blockTokens > maxTokens) {
+      budgetLimited = true;
       if (blocks.length > 0) break;
       const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
       if (!excerpt) break;
@@ -5132,7 +5134,7 @@ ${rendered}`;
     estimatedTokens += blockTokens;
   }
   const text = blocks.join("\n\n");
-  return { text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds };
+  return { text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds, budgetLimited };
 }
 function renderRecallMessage(entry) {
   if (!entry.message || typeof entry.message !== "object") return null;
@@ -5370,7 +5372,7 @@ function isReflection(value) {
 }
 function isObservationsRecordedData(value) {
   if (!isPlainRecord(value)) return false;
-  return Array.isArray(value.observations) && value.observations.length > 0 && value.observations.every(isObservation) && isNonEmptyString(value.coversUpToId);
+  return Array.isArray(value.observations) && value.observations.every(isObservation) && isNonEmptyString(value.coversUpToId);
 }
 function isReflectionsRecordedData(value) {
   if (!isPlainRecord(value)) return false;
@@ -5405,7 +5407,7 @@ function isReflectionsDroppedEntry(entry) {
   return entry.type === "custom" && entry.customType === OM_REFLECTIONS_DROPPED && isReflectionsDroppedData(entry.data);
 }
 function buildObservationsRecordedData(observations, coversUpToId) {
-  if (observations.length === 0 || !isNonEmptyString(coversUpToId)) return void 0;
+  if (!isNonEmptyString(coversUpToId)) return void 0;
   return { observations, coversUpToId };
 }
 function buildReflectionsRecordedData(reflections, coversUpToId) {
@@ -5446,7 +5448,7 @@ function isNonEmptyArray(value) {
 function isValidCoverageEntry(entry, customType) {
   if (entry.type !== "custom" || entry.customType !== customType) return false;
   if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
-  if (customType === OM_OBSERVATIONS_RECORDED) return isNonEmptyArray(entry.data.observations);
+  if (customType === OM_OBSERVATIONS_RECORDED) return Array.isArray(entry.data.observations);
   if (customType === OM_REFLECTIONS_RECORDED) return isNonEmptyArray(entry.data.reflections);
   return isNonEmptyArray(entry.data.observationIds);
 }
@@ -6171,7 +6173,7 @@ async function catchUpObserver(args) {
   let branch = entries;
   for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
     if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-    const { text: chunk, sourceEntryIds, estimatedTokens } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
+    const { text: chunk, sourceEntryIds, estimatedTokens, budgetLimited } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
     const coversUpToId = sourceEntryIds.at(-1);
     if (!chunk.trim() || !coversUpToId) break;
     const fullMemory = fullProjection(branch);
@@ -6208,11 +6210,13 @@ async function catchUpObserver(args) {
       return { ...result, stoppedBecause: "error" };
     }
     if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-    const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : void 0;
-    if (!data) {
-      debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
-      return { ...result, stoppedBecause: "empty" };
+    observations ??= [];
+    if (observations.length === 0) {
+      debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId, advanceCoverage: budgetLimited });
+      if (!budgetLimited) return { ...result, stoppedBecause: "empty" };
     }
+    const data = buildObservationsRecordedData(observations, coversUpToId);
+    if (!data) break;
     pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
     result.chunksRecorded++;
     debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
@@ -7696,7 +7700,8 @@ async function runObserverStage(pi, runtime, ctx, resolver, options) {
     text: chunk,
     sourceEntryIds,
     estimatedTokens: chunkTokens,
-    truncatedSourceEntryIds
+    truncatedSourceEntryIds,
+    budgetLimited
   } = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
   if (!chunk.trim() || sourceEntryIds.length === 0) return "continue";
   const coversUpToId = capCoverage(entries, sourceEntryIds.at(-1), options);
@@ -7746,7 +7751,7 @@ async function runObserverStage(pi, runtime, ctx, resolver, options) {
       signal: workerSignal(runtime, options),
       thinkingLevel: workerThinkingLevel(runtime, worker),
       modelRegistry: ctx.modelRegistry
-    }), workerSignal(runtime, options));
+    }), workerSignal(runtime, options)) ?? [];
   } catch (error) {
     if (wasAborted(runtime, options)) {
       debugLog("observer.aborted", { coversUpToId });
@@ -7762,14 +7767,16 @@ async function runObserverStage(pi, runtime, ctx, resolver, options) {
     debugLog("observer.aborted", { coversUpToId });
     return "abort";
   }
-  if (!observations || observations.length === 0) {
-    debugLog("observer.empty", { coversUpToId });
-    runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+  if (observations.length === 0) {
+    debugLog("observer.empty", { coversUpToId, advanceCoverage: budgetLimited });
     if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-      "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
+      budgetLimited ? "Observational memory: observer found nothing new in this capped chunk (coverage advanced)" : "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
       "info"
     );
-    return "continue";
+    if (!budgetLimited) {
+      runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+      return "continue";
+    }
   }
   runtime.observerEmptyBackoff = void 0;
   const data = buildObservationsRecordedData(observations, coversUpToId);
@@ -7782,7 +7789,7 @@ async function runObserverStage(pi, runtime, ctx, resolver, options) {
   appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
   if (options.report) options.report.observationsRecorded += observations.length;
   debugLog("observer.appended", { count: observations.length, coversUpToId });
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
+  if (observations.length > 0 && shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
     `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
     "info"
   );
@@ -7794,6 +7801,14 @@ async function runReflectorStage(pi, runtime, ctx, resolver, options) {
   if (!options.forceReflection && reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
   const observationCoverageId = capCoverage(entries, latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED), options);
   if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
+  const folded = foldLedger(entries);
+  const { sessionId, sessionFile } = debugSessionMetadata(ctx);
+  const sessionIdentity = sessionId ?? sessionFile;
+  const fingerprint = hashId(JSON.stringify([folded.activeObservations, folded.activeReflections]));
+  if (!options.forceReflection && runtime.lastReflectorInput?.fingerprint === fingerprint && runtime.lastReflectorInput.sessionIdentity === sessionIdentity) {
+    debugLog("reflector.unchanged_memory", {});
+    return { outcome: "continue", sameRunReflections: [] };
+  }
   if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
     `Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`,
     "info"
@@ -7804,7 +7819,6 @@ async function runReflectorStage(pi, runtime, ctx, resolver, options) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
   }
-  const folded = foldLedger(entries);
   const projectFiles = resolveProjectContextFiles(runtime, ctx.cwd);
   const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
     const reflectorMemory = boundWorkerMemory(
@@ -7833,6 +7847,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver, options) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
   }
+  runtime.lastReflectorInput = { sessionIdentity, fingerprint };
   const sameRunReflections = [];
   const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : void 0;
   if (data) {
@@ -8329,6 +8344,8 @@ var Runtime = class {
   availabilityRecheckedAt = /* @__PURE__ */ new Map();
   /** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
   observerEmptyBackoff;
+  /** Last completed crystallize input; coverage-only changes do not change active memory. */
+  lastReflectorInput;
   ensureConfig(cwd) {
     if (this.configLoaded) return;
     this.config = loadConfig(cwd);

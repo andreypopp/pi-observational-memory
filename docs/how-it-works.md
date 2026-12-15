@@ -108,7 +108,7 @@ type Observation = {
 }
 ```
 
-The builder rejects empty observation arrays, so no empty progress entries are written.
+An empty observation array is a coverage-only record: it advances the watermark without adding to memory.
 
 ### Reflections recorded
 
@@ -190,9 +190,9 @@ The observer trigger runs on `turn_end`.
 10. Run `runObserver()` in a background task.
 11. Validate source ids returned by the model.
 12. Compute deterministic 12-character ids and per-observation token counts in code.
-13. Append `om.observations.recorded` only if at least one observation was accepted.
+13. Append `om.observations.recorded` if observations were accepted or if a budget-limited chunk completed without observations.
 
-If no observations are generated, the worker writes no entry and does not advance coverage. A later eligible observer run will see a larger range. Deliberate empty runs back off until another `observeAfterTokens` worth of new source tokens arrives, so they do not re-fire every turn. Observer chunks target a fixed 60,000 estimated tokens, oldest-first, so an oversized uncovered span drains in slices; the oldest entry is always included even if it alone exceeds the target, preventing coverage from stalling. API/stream failures surface as `observer failed` / `observer.stream_error` rather than as an empty run.
+An uncapped empty chunk leaves coverage unchanged and backs off until another `observeAfterTokens` worth of source tokens arrives, when the observer can retry with more context. A budget-limited chunk cannot grow by adding entries to the backlog, so a clean empty result advances coverage, including during compaction catch-up. A single oversized entry is presented as a head/tail excerpt; the original stays in the ledger. API/stream failures surface as `observer failed` / `observer.stream_error` and do not count as clean empty results.
 
 ## Reflect/drop flow
 
@@ -205,7 +205,7 @@ Reflect/drop also runs on `turn_end`, but only when the observer is not due.
 5. Check the reflector raw-token clock against `reflectAfterTokens`.
 6. Resolve the model only for stages that are ready to run.
 7. Fold current ledger state.
-8. If reflector is due and observation coverage exists, run the reflector. Each active observation line is annotated with current reflection coverage (`none`, `partial`, or `strong`) so the reflector can review uncovered durable facts without treating coverage as a quota.
+8. If the reflector is due, observation coverage exists, and active observations or reflections differ from its last completed input in this session, run the reflector. Forced runs bypass this check. Each active observation line is annotated with current reflection coverage (`none`, `partial`, or `strong`) so the reflector can review uncovered durable facts without treating coverage as a quota.
 9. Append non-empty `om.reflections.recorded` with `coversUpToId` set to the latest observation coverage marker. Support ids are downstream dropper coverage evidence and should include all and only observations whose durable meaning is preserved with equivalent fidelity. The crystallize prompt shows active reflections only, but its duplicate check covers every recorded reflection id, retired ones included, except ids retired as `project-instructions`.
 10. If crystallize appended reflections, run the review (`src/agents/reviewer`, tool `tidy_reflections`) on the same resolved reflector model, with the same per-call fallback retry. It sees active reflections as `[id] (recorded YYYY-MM-DD HH:MM) [new]? content` plus active observations as evidence. Each plain retirement names a kind (`stale`, `duplicate`, `project-instructions`). Code validates every decision and reports problems back to the model: ids must be active, each id is decided once, `[new]` ids can be retired outright only with kind `project-instructions`, and content must be one non-empty line. A replacement whose content hashes to a retired id or to one of its own replaced ids is rejected. A replacement whose content hashes to another active reflection retires the replaced ids with `replacedBy` set to that reflection. Accepted decisions are written with the crystallize coverage marker: one `om.reflections.recorded` entry with the replacements, one `om.reflections.dropped` entry per replacement group (with `replacedBy`), and one per retirement kind for plain retirements. A review failure is recorded as a review error (`review failed: …`), and crystallize output is kept. `runConsolidationPipeline(..., { forceReflection: true })` runs the reflector regardless of its clock and reviews even when crystallize records nothing.
 Both calls get the project context block at the top of their user message: `PROJECT INSTRUCTIONS (loaded into every session of this project; reference only):` followed by `### <path>` and each file's content (the same on claude-bridge and direct models; the worker instructions stay where `workerMessages` puts them). The files come from the `before_agent_start` snapshot, from `/om:reflect`'s or `/om:ground`'s `ctx.getSystemPromptOptions()` refresh, or, when neither exists yet (a fresh runtime after `/reload`, or a run started with `triggerTurn`, which skips `before_agent_start`), from Pi's exported `loadProjectContextFiles({ cwd, agentDir })`. Whole files are kept within `max(20000, floor(0.1 * reflector contextWindow))` estimated tokens (or `projectContextMaxTokens`), filled from the most specific (last) file backwards; omitted files are listed as `(omitted: <path>, ~N tokens)`. With no files, or `projectContext: false`, the user message is unchanged. Each call logs `reflector.project_context` (call, source `snapshot|command|loader|none`, file count, estimated tokens, omitted paths).

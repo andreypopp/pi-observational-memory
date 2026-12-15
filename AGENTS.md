@@ -94,6 +94,13 @@ with the removed kind `promoted` fail validation and are ignored everywhere, so 
 it as a `USER INSTRUCTION` block after PROJECT INSTRUCTIONS (`agents/user-instruction.ts`, whose header holds the rule, so
 system prompts never change). Observer and dropper never get it; blank args leave every input byte-for-byte unchanged.
 
+## Empty worker results
+
+A clean empty observer result advances coverage for budget-limited chunks via an empty
+`om.observations.recorded` array (both background and compaction catch-up). Keep the
+backoff for uncapped chunks that can grow on retry; never treat stream failures as empty.
+Automatic crystallize skips unchanged active memory after a completed call; forced runs bypass the cache.
+
 ## Maintaining this file
 
 Keep this file for knowledge useful to almost every future agent session in this project.

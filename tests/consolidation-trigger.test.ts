@@ -596,12 +596,13 @@ describe("V3 consolidation trigger", () => {
 
 	it("surfaces API stream errors as observer failure, never as empty", async () => {
 		mockAgents.runObserver.mockRejectedValueOnce(new ObserverStreamError("error", "prompt is too long: 5198507 tokens > 1000000 maximum"));
-		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
-		const { fire, runLaunchedWork, pi, runtime, ctx } = setup({ entries, reflectAfterTokens: 999 });
+		const entries = [textCustomMessage("raw-1", "a".repeat(2000))];
+		const { fire, runLaunchedWork, pi, runtime, ctx } = setup({ entries, observerChunkMaxTokens: 256, reflectAfterTokens: 999 });
 
 		fire();
 		await runLaunchedWork();
 
+		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({ chunk: expect.stringContaining("middle omitted") }));
 		expect(runtime.lastObserverError).toContain("prompt is too long");
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
 			'Observational memory: observer failed: observer stream ended with stopReason "error": prompt is too long: 5198507 tokens > 1000000 maximum',
@@ -641,6 +642,37 @@ describe("V3 consolidation trigger", () => {
 		expect(mockAgents.runObserver.mock.invocationCallOrder[0]).toBeLessThan(mockAgents.runReflector.mock.invocationCallOrder[0]);
 		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_OBSERVATIONS_RECORDED, { observations: [obsA], coversUpToId: "raw-1" }]);
 		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }]);
+	});
+
+	it("does not rerun the reflector on unchanged active memory", async () => {
+		const { fire, runLaunchedWork, addEntries, pi, runtime, ctx } = setup({
+			entries: [textCustomMessage("raw-1", "aaaaaaaa"), observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" })],
+			observeAfterTokens: 999,
+		});
+		for (let i = 0; i < 3; i++) {
+			fire();
+			await runLaunchedWork();
+		}
+		expect(mockAgents.runReflector).toHaveBeenCalledTimes(1);
+
+		// Moving source coverage alone does not change reflector inputs.
+		addEntries(textCustomMessage("raw-2", "bbbbbbbb"), observationsRecordedEntry("om-empty", {
+			observations: [], coversUpToId: "raw-2",
+		}));
+		fire();
+		await runLaunchedWork();
+		expect(mockAgents.runReflector).toHaveBeenCalledTimes(1);
+
+		addEntries(textCustomMessage("raw-3", "cccccccc"), observationsRecordedEntry("om-next", {
+			observations: [observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-3"], tokenCount: 10 })],
+			coversUpToId: "raw-3",
+		}));
+		fire();
+		await runLaunchedWork();
+		expect(mockAgents.runReflector).toHaveBeenCalledTimes(2);
+
+		await runConsolidationPipeline(pi as any, runtime as any, ctx as any, { forceReflection: true });
+		expect(mockAgents.runReflector).toHaveBeenCalledTimes(3);
 	});
 
 	it("runs reflector-only and appends non-empty reflections", async () => {
@@ -1197,6 +1229,27 @@ describe("observer chunk cap", () => {
 
 		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(2, expect.objectContaining({ allowedSourceEntryIds: ["raw-2"] }));
 		expect(pi.appendEntry).toHaveBeenNthCalledWith(2, OM_OBSERVATIONS_RECORDED, { observations: [second], coversUpToId: "raw-2" });
+	});
+
+	it("advances past an empty truncated chunk and observes the next entry", async () => {
+		const next = observation("555555555555", { sourceEntryIds: ["raw-next"], tokenCount: 4 });
+		mockAgents.runObserver.mockResolvedValueOnce(undefined).mockResolvedValueOnce([next]);
+		const { fire, runLaunchedWork, pi } = setup({
+			entries: [textCustomMessage("raw-huge", "x".repeat(2000)), textCustomMessage("raw-next", "later")],
+			observerChunkMaxTokens: 256,
+			reflectAfterTokens: 999,
+		});
+		fire();
+		await runLaunchedWork();
+		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(1, expect.objectContaining({
+			allowedSourceEntryIds: ["raw-huge"],
+			chunk: expect.stringContaining("middle omitted"),
+		}));
+		expect(pi.appendEntry).toHaveBeenNthCalledWith(1, OM_OBSERVATIONS_RECORDED, { observations: [], coversUpToId: "raw-huge" });
+
+		fire();
+		await runLaunchedWork();
+		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(2, expect.objectContaining({ allowedSourceEntryIds: ["raw-next"] }));
 	});
 
 	it("bounds one oversized tool result, preserves provenance, and continues on the next run", async () => {

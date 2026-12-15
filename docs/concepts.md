@@ -77,15 +77,13 @@ Dropping does not delete history. Dropped observations remain recallable from le
 
 ### Observer
 
-The observer runs asynchronously from `turn_end` when raw/source tokens after the latest observation coverage marker reach `observeAfterTokens`. After a deliberate empty result, it waits for another `observeAfterTokens` of source tokens before retrying the uncovered range.
-
-It receives an oldest-first chunk of raw/source entries, validates source ids, and appends a non-empty `om.observations.recorded` entry. Chunking targets a fixed 60,000 estimated tokens but always includes at least one entry, so a single oversized entry cannot stall coverage. If there is nothing worth recording, it writes no entry and leaves the raw range uncovered.
+The observer runs asynchronously from `turn_end` when raw/source tokens after the latest observation coverage marker reach `observeAfterTokens`. It receives an oldest-first chunk of raw/source entries, validates source IDs, and appends an `om.observations.recorded` entry. If the run succeeds but records nothing, a budget-limited chunk (including a single oversized entry shown as a head/tail excerpt) still advances coverage. An uncapped empty chunk leaves coverage unchanged so the observer can retry with more context after another `observeAfterTokens` of source tokens. Stream failures do not advance coverage.
 
 ### Reflector
 
 The reflector runs in the reflect/drop lane from `turn_end` when its raw-token clock reaches `reflectAfterTokens` and the observer is not due.
 
-It reads active observations and active reflections, then appends durable new reflections as `om.reflections.recorded`. Reflections must cite valid supporting observation ids. It never proposes a reflection again once it has been retired, unless it was retired as covered by project instructions.
+It skips automatic runs when active observations and reflections are unchanged since the last completed run in the session. Otherwise it reads that active memory and appends durable new reflections as `om.reflections.recorded`. Reflections must cite valid supporting observation ids. It never proposes a reflection again once it has been retired, unless it was retired as covered by project instructions.
 
 Both reflector calls also see the session's project context files (AGENTS.md, CLAUDE.md, the global `~/.pi/agent/AGENTS.md`) as reference data under `PROJECT INSTRUCTIONS`. The main agent already reads those files on every call, so a reflection that restates them is paid twice. Crystallize does not record what they already say, but still records facts that correct, update, or contradict them. The observer and dropper never see them. See [`projectContext`](configuration.md#projectcontext).
 

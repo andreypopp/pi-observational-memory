@@ -15,11 +15,12 @@ import {
 	observationToSummaryLine,
 	reflectionToSummaryLine,
 	type Entry,
+	type Observation,
 	type UnobservedSourceSpan,
 } from "../session-ledger/index.js";
 
 export type CatchUpResult = {
-	/** Observer chunks that recorded observations. */
+	/** Observer chunks that advanced coverage, including capped empty chunks. */
 	chunksRecorded: number;
 	/** Why catch-up stopped before covering the whole gap, if it did. */
 	stoppedBecause?: "max_chunks" | "empty" | "error" | "model_unavailable" | "aborted";
@@ -41,8 +42,8 @@ export type CatchUpArgs = {
  * `session_before_compact`, where Pi waits for the hook and no session request
  * is in flight, so the memory model call does not compete with the session.
  * Each recorded chunk advances the observation frontier; the caller re-resolves
- * the cut afterwards. A chunk that yields no observations, fails, or hits the
- * chunk cap stops the catch-up and the remaining gap is handled as before
+ * the cut afterwards. An uncapped empty chunk, failure, or hitting the
+ * chunk count limit stops catch-up and the remaining gap is handled as before
  * (retained or delegated). Nothing is ever appended for a failed chunk.
  */
 export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult> {
@@ -77,7 +78,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 	for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
 		if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 
-		const { text: chunk, sourceEntryIds, estimatedTokens } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
+		const { text: chunk, sourceEntryIds, estimatedTokens, budgetLimited } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
 		const coversUpToId = sourceEntryIds.at(-1);
 		if (!chunk.trim() || !coversUpToId) break;
 
@@ -91,7 +92,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 		}
 		debugLog("compaction.catch_up.chunk", { chunkIndex, sourceEntryCount: sourceEntryIds.length, estimatedTokens, coversUpToId });
 
-		let observations;
+		let observations: Observation[] | undefined;
 		try {
 			observations = await runObserver({
 				model: resolved.model as any,
@@ -117,15 +118,17 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 		}
 		if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 
-		const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : undefined;
-		if (!data) {
-			debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
-			return { ...result, stoppedBecause: "empty" };
+		observations ??= [];
+		if (observations.length === 0) {
+			debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId, advanceCoverage: budgetLimited });
+			if (!budgetLimited) return { ...result, stoppedBecause: "empty" };
 		}
+		const data = buildObservationsRecordedData(observations, coversUpToId);
+		if (!data) break;
 
 		pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
 		result.chunksRecorded++;
-		debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations!.length, coversUpToId });
+		debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
 
 		// Coverage is positional: everything at or before the marker counts as
 		// covered, including entries the serializer skipped for lack of

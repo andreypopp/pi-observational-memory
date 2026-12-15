@@ -66,14 +66,15 @@ describe("session-ledger V3 type guards and builders", () => {
 		expect(isObservationsDroppedData(dropData)).toBe(true);
 	});
 
-	it("rejects empty ledger entry data so no empty progress entries can be appended", () => {
-		expect(isObservationsRecordedData({ observations: [], coversUpToId: "raw-1" })).toBe(false);
+	it("accepts coverage-only observation records but not empty reflections or drops", () => {
+		expect(isObservationsRecordedData({ observations: [], coversUpToId: "raw-1" })).toBe(true);
+		expect(isObservationsRecordedData({ observations: [], coversUpToId: "" })).toBe(false);
 		expect(isReflectionsRecordedData({ reflections: [], coversUpToId: "raw-1" })).toBe(false);
 		expect(isObservationsDroppedData({ observationIds: [], coversUpToId: "raw-1" })).toBe(false);
 	});
 
-	it("builders return undefined for empty arrays and data for non-empty arrays", () => {
-		expect(buildObservationsRecordedData([], "raw-1")).toBeUndefined();
+	it("builds coverage-only observation records and non-empty memory records", () => {
+		expect(buildObservationsRecordedData([], "raw-1")).toEqual({ observations: [], coversUpToId: "raw-1" });
 		expect(buildReflectionsRecordedData([], "raw-1")).toBeUndefined();
 		expect(buildObservationsDroppedData([], "raw-1")).toBeUndefined();
 

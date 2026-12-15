@@ -144,6 +144,21 @@ describe("compaction hook synchronous catch-up", () => {
 		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("keeping them in context"), "info");
 	});
 
+	it("advances past an empty truncated chunk during catch-up", async () => {
+		const tail = observation("cccccccccccc", { sourceEntryIds: ["a2"], tokenCount: 12 });
+		mockAgents.runObserver.mockResolvedValueOnce(undefined).mockResolvedValueOnce([tail]);
+		const { run, pi } = setup({ entries: laggingBranch("x".repeat(2000)), observerChunkMaxTokens: 256 });
+
+		const result = await run("u2") as any;
+
+		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(1, expect.objectContaining({
+			allowedSourceEntryIds: ["t1"], chunk: expect.stringContaining("middle omitted"),
+		}));
+		expect(pi.appendEntry).toHaveBeenNthCalledWith(1, OM_OBSERVATIONS_RECORDED, { observations: [], coversUpToId: "t1" });
+		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(2, expect.objectContaining({ allowedSourceEntryIds: ["a2"] }));
+		expect(result.compaction.firstKeptEntryId).toBe("u2");
+	});
+
 	it("falls back to retaining the tail when the observer records nothing", async () => {
 		mockAgents.runObserver.mockResolvedValueOnce([]);
 		const { run, pi } = setup({ entries: laggingBranch() });
@@ -156,7 +171,7 @@ describe("compaction hook synchronous catch-up", () => {
 
 	it("falls back to retaining the tail and warns when the observer fails", async () => {
 		mockAgents.runObserver.mockRejectedValueOnce(new Error("Connection error."));
-		const { run, pi, ctx } = setup({ entries: laggingBranch() });
+		const { run, pi, ctx } = setup({ entries: laggingBranch("x".repeat(2000)), observerChunkMaxTokens: 256 });
 
 		const result = await run("u2") as any;
 

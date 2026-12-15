@@ -69,6 +69,7 @@ describe("source-addressed serialization budget", () => {
 			sourceEntryIds: [],
 			estimatedTokens: 0,
 			truncatedSourceEntryIds: [],
+			budgetLimited: true,
 		});
 	});
 

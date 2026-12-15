@@ -154,7 +154,6 @@ export function isObservationsRecordedData(value: unknown): value is Observation
 	if (!isPlainRecord(value)) return false;
 	return (
 		Array.isArray(value.observations) &&
-		value.observations.length > 0 &&
 		value.observations.every(isObservation) &&
 		isNonEmptyString(value.coversUpToId)
 	);
@@ -234,7 +233,8 @@ export function buildObservationsRecordedData(
 	observations: Observation[],
 	coversUpToId: string,
 ): ObservationsRecordedEntryData | undefined {
-	if (observations.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
+	// A completed, budget-limited chunk can cover source without adding memory.
+	if (!isNonEmptyString(coversUpToId)) return undefined;
 	return { observations, coversUpToId };
 }
 

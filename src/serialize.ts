@@ -164,6 +164,7 @@ export type SourceAddressedSerialization = {
 	sourceEntryIds: string[];
 	estimatedTokens: number;
 	truncatedSourceEntryIds: string[];
+	budgetLimited: boolean;
 };
 
 export type SourceAddressedSerializationOptions = {
@@ -205,6 +206,7 @@ export function serializeSourceAddressedBranchEntries(
 	const sourceEntryIds: string[] = [];
 	const truncatedSourceEntryIds: string[] = [];
 	let estimatedTokens = 0;
+	let budgetLimited = false;
 
 	for (const entry of entries) {
 		if (!entry.id || !isSourceRenderableEntry(entry)) continue;
@@ -217,6 +219,7 @@ export function serializeSourceAddressedBranchEntries(
 		const maxTokens = options.maxTokens;
 
 		if (maxTokens !== undefined && estimatedTokens + blockTokens > maxTokens) {
+			budgetLimited = true;
 			if (blocks.length > 0) break;
 			const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
 			if (!excerpt) break;
@@ -233,7 +236,7 @@ export function serializeSourceAddressedBranchEntries(
 	}
 
 	const text = blocks.join("\n\n");
-	return { text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds };
+	return { text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds, budgetLimited };
 }
 
 function renderRecallMessage(entry: RenderableEntry): string | null {

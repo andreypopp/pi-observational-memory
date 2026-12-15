@@ -8,6 +8,7 @@ import { runReflectionReview } from "../agents/reviewer/agent.js";
 import type { GroundingReviewArgs } from "../agents/reviewer/grounding.js";
 import { createRepoTools } from "../agents/reviewer/repo-tools.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
+import { hashId } from "../ids.js";
 import type { ConsolidationReport, GroundingRequest, PassProgressDetail, PassStage } from "../reflect-report.js";
 import { resolveObserverChunkMaxTokens, resolveProjectContextMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { resolveProjectContextFiles, type ResolvedProjectContextFiles } from "./project-context.js";
@@ -589,6 +590,7 @@ async function runObserverStage(
 		sourceEntryIds,
 		estimatedTokens: chunkTokens,
 		truncatedSourceEntryIds,
+		budgetLimited,
 	} = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
 	if (!chunk.trim() || sourceEntryIds.length === 0) return "continue";
 	const coversUpToId = capCoverage(entries, sourceEntryIds.at(-1), options);
@@ -627,9 +629,9 @@ async function runObserverStage(
 		omittedObservations: memory.omittedObservations,
 	});
 
-	let observations: Observation[] | undefined;
+	let observations: Observation[];
 	try {
-		observations = await runStageWithFallback(ctx, "observer", resolved, resolver, (worker) => runObserver({
+		observations = (await runStageWithFallback(ctx, "observer", resolved, resolver, (worker) => runObserver({
 			model: worker.model as any,
 			apiKey: worker.apiKey,
 			headers: worker.headers,
@@ -643,7 +645,7 @@ async function runObserverStage(
 			signal: workerSignal(runtime, options),
 			thinkingLevel: workerThinkingLevel(runtime, worker),
 			modelRegistry: ctx.modelRegistry,
-		}), workerSignal(runtime, options));
+		}), workerSignal(runtime, options))) ?? [];
 	} catch (error) {
 		if (wasAborted(runtime, options)) {
 			debugLog("observer.aborted", { coversUpToId });
@@ -661,16 +663,20 @@ async function runObserverStage(
 		debugLog("observer.aborted", { coversUpToId });
 		return "abort";
 	}
-	if (!observations || observations.length === 0) {
-		// Deliberate empty: routine info, not a warning, and back off re-fires
-		// over the same span (#23).
-		debugLog("observer.empty", { coversUpToId });
-		runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+	if (observations.length === 0) {
+		debugLog("observer.empty", { coversUpToId, advanceCoverage: budgetLimited });
 		if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-			"Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
+			budgetLimited
+				? "Observational memory: observer found nothing new in this capped chunk (coverage advanced)"
+				: "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
 			"info",
 		);
-		return "continue";
+		// An uncapped chunk can grow on retry (#23); a capped one would
+		// keep sending the same prefix and block the entries behind it.
+		if (!budgetLimited) {
+			runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+			return "continue";
+		}
 	}
 	runtime.observerEmptyBackoff = undefined;
 
@@ -684,7 +690,7 @@ async function runObserverStage(
 	appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
 	if (options.report) options.report.observationsRecorded += observations.length;
 	debugLog("observer.appended", { count: observations.length, coversUpToId });
-	if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
+	if (observations.length > 0 && shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
 		`Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
 		"info",
 	);
@@ -705,6 +711,17 @@ async function runReflectorStage(
 	const observationCoverageId = capCoverage(entries, latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED), options);
 	if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
 
+	const folded = foldLedger(entries);
+	const { sessionId, sessionFile } = debugSessionMetadata(ctx);
+	const sessionIdentity = sessionId ?? sessionFile;
+	const fingerprint = hashId(JSON.stringify([folded.activeObservations, folded.activeReflections]));
+	if (!options.forceReflection
+		&& runtime.lastReflectorInput?.fingerprint === fingerprint
+		&& runtime.lastReflectorInput.sessionIdentity === sessionIdentity) {
+		debugLog("reflector.unchanged_memory", {});
+		return { outcome: "continue", sameRunReflections: [] };
+	}
+
 	if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
 		`Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`,
 		"info",
@@ -716,7 +733,6 @@ async function runReflectorStage(
 		return { outcome: "abort", sameRunReflections: [] };
 	}
 
-	const folded = foldLedger(entries);
 	const projectFiles = resolveProjectContextFiles(runtime, ctx.cwd);
 	const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
 		const reflectorMemory = boundWorkerMemory(
@@ -745,6 +761,7 @@ async function runReflectorStage(
 		debugLog("reflector.aborted", {});
 		return { outcome: "abort", sameRunReflections: [] };
 	}
+	runtime.lastReflectorInput = { sessionIdentity, fingerprint };
 	const sameRunReflections: Reflection[] = [];
 	const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : undefined;
 	if (data) {

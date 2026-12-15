@@ -162,6 +162,9 @@ export class Runtime {
 		tokensAtEmpty: number;
 	} | undefined;
 
+	/** Last completed crystallize input; coverage-only changes do not change active memory. */
+	lastReflectorInput: { sessionIdentity: string | undefined; fingerprint: string } | undefined;
+
 	ensureConfig(cwd: string): void {
 		if (this.configLoaded) return;
 		this.config = loadConfig(cwd);
